@@ -855,6 +855,26 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformReadOp(const substrait::Rel &so
 				scan = make_shared_ptr<ViewRelation>(context_wrapper, schema_name, table_name);
 			}
 		}
+	} else if (sget.has_extension_table()) {
+		// A table function (e.g. range/generate_series) encoded by the producer as an
+		// extension table: field 0 is the function name, the rest are positional args.
+		substrait::Expression_Nested_Struct call;
+		if (!sget.extension_table().detail().UnpackTo(&call) || call.fields_size() < 1) {
+			throw NotImplementedException("Unsupported extension table in substrait read");
+		}
+		auto func_name = call.fields(0).literal().string();
+		vector<Value> parameters;
+		for (int i = 1; i < call.fields_size(); i++) {
+			parameters.push_back(TransformLiteralToValue(call.fields(i).literal()));
+		}
+		named_parameter_map_t empty_named_params;
+		if (acquire_lock) {
+			scan = make_shared_ptr<TableFunctionRelation>(context, func_name, std::move(parameters),
+			                                              empty_named_params);
+		} else {
+			scan = make_shared_ptr<TableFunctionRelation>(context_wrapper, func_name, std::move(parameters),
+			                                              empty_named_params);
+		}
 	} else if (sget.has_local_files()) {
 		vector<Value> parquet_files;
 		auto local_file_items = sget.local_files().items();

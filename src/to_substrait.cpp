@@ -2159,8 +2159,31 @@ substrait::Rel *DuckDBToSubstrait::TransformGet(LogicalOperator &dop) {
 	auto &dget = dop.Cast<LogicalGet>();
 
 	if (!dget.function.get_bind_info) {
-		throw NotImplementedException("This Scanner Type can't be used in substrait because a get bind info "
-		                              "is not yet implemented");
+		// Table functions such as range()/generate_series() have no get_bind_info and no
+		// native substrait representation. Encode the function name and its positional
+		// argument values into an extension table so the consumer can rebuild the call.
+		auto sget = get_rel->mutable_read();
+		auto base_schema = new substrait::NamedStruct();
+		auto type_info = new substrait::Type_Struct();
+		type_info->set_nullability(substrait::Type_Nullability_NULLABILITY_REQUIRED);
+		for (idx_t i = 0; i < dget.names.size(); i++) {
+			base_schema->add_names(dget.names[i]);
+			auto depth_names = DepthFirstNames(dget.returned_types[i]);
+			for (auto &name : depth_names) {
+				base_schema->add_names(name);
+			}
+			*type_info->add_types() = DuckToSubstraitType(dget.returned_types[i], nullptr, false);
+		}
+		base_schema->set_allocated_struct_(type_info);
+		sget->set_allocated_base_schema(base_schema);
+
+		substrait::Expression_Nested_Struct call;
+		call.add_fields()->mutable_literal()->set_string(dget.function.name);
+		for (auto &param : dget.parameters) {
+			TransformConstant(param, *call.add_fields());
+		}
+		sget->mutable_extension_table()->mutable_detail()->PackFrom(call);
+		return get_rel;
 	}
 	auto bind_info = dget.function.get_bind_info(dget.bind_data.get());
 	auto sget = get_rel->mutable_read();
