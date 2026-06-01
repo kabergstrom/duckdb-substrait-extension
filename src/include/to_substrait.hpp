@@ -59,6 +59,7 @@ private:
 	substrait::Rel *TransformOp(LogicalOperator &dop);
 	substrait::Rel *TransformFilter(LogicalOperator &dop);
 	substrait::Rel *TransformProjection(LogicalOperator &dop);
+	substrait::Rel *TransformUnnest(LogicalOperator &dop);
 	substrait::Rel *TransformTopN(LogicalOperator &dop);
 	substrait::Rel *TransformLimit(LogicalOperator &dop);
 	substrait::Rel *TransformOrderBy(LogicalOperator &dop);

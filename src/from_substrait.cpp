@@ -243,6 +243,11 @@ unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformScalarFunctionExpr(cons
 		return make_uniq<LambdaExpression>(make_uniq_base<ParsedExpression, ColumnRefExpression>("x"),
 		                                   std::move(children[0]));
 	}
+	if (function_name == "__substrait_unnest__") {
+		// Rebuild unnest(list) in the projection select list; DuckDB's binder turns it back
+		// into a LogicalUnnest (re-creating the cardinality change).
+		return make_uniq<FunctionExpression>("unnest", std::move(children));
+	}
 	// string compare galore
 	// TODO simplify this
 	if (function_name == "and") {

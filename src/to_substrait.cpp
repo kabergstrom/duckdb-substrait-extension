@@ -9,6 +9,7 @@
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/planner/expression/list.hpp"
+#include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -1254,6 +1255,39 @@ bool DuckDBToSubstrait::IsPassthroughProjection(LogicalProjection &dproj, idx_t 
 	}
 	needs_output_mapping = child_column_count != exp_col_idx;
 	return child_column_count == exp_col_idx && isPassThrough;
+}
+
+substrait::Rel *DuckDBToSubstrait::TransformUnnest(LogicalOperator &dop) {
+	// Substrait has no UNNEST relation. UNNEST is reconstructable at the parser level
+	// (unnest(list) in a projection select list re-creates the cardinality change), so emit
+	// a project over the child that passes the child columns through and adds, for each
+	// unnest expression, a __substrait_unnest__(list) marker the consumer rebuilds as
+	// unnest(list). The output layout matches LogicalUnnest: child columns then unnested
+	// expressions.
+	auto &dunnest = dop.Cast<LogicalUnnest>();
+	auto &child = *dop.children[0];
+	idx_t child_count = child.types.size();
+
+	auto rel = new substrait::Rel();
+	auto sproj = rel->mutable_project();
+	sproj->set_allocated_input(TransformOp(child));
+
+	vector<int32_t> output_mapping;
+	for (idx_t i = 0; i < child_count; i++) {
+		// Passthrough child column i (emit via the mapping as an input reference).
+		output_mapping.push_back(static_cast<int32_t>(i));
+	}
+	for (idx_t j = 0; j < dunnest.expressions.size(); j++) {
+		auto &unnest_expr = dunnest.expressions[j]->Cast<BoundUnnestExpression>();
+		auto marker = sproj->add_expressions()->mutable_scalar_function();
+		TransformExpr(*unnest_expr.child, *marker->add_arguments()->mutable_value());
+		vector<::substrait::Type> arg_types {DuckToSubstraitType(unnest_expr.child->return_type)};
+		marker->set_function_reference(RegisterFunction("__substrait_unnest__", arg_types));
+		*marker->mutable_output_type() = DuckToSubstraitType(unnest_expr.return_type);
+		output_mapping.push_back(static_cast<int32_t>(child_count + j));
+	}
+	sproj->set_allocated_common(CreateOutputMapping(output_mapping));
+	return rel;
 }
 
 substrait::Rel *DuckDBToSubstrait::TransformProjection(LogicalOperator &dop) {
@@ -2709,6 +2743,8 @@ substrait::Rel *DuckDBToSubstrait::TransformOp(LogicalOperator &dop) {
 		return TransformOrderBy(dop);
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 		return TransformProjection(dop);
+	case LogicalOperatorType::LOGICAL_UNNEST:
+		return TransformUnnest(dop);
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		return TransformComparisonJoin(dop);
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
