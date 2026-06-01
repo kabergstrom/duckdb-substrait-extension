@@ -189,8 +189,12 @@ void DuckDBToSubstrait::TransformTime(const Value &dval, substrait::Expression &
 }
 
 void DuckDBToSubstrait::TransformTimestamp(const Value &dval, substrait::Expression &sexpr) {
-	auto &sval = *sexpr.mutable_literal();
-	sval.set_string(dval.ToString());
+	// Emit as cast(<string> AS <timestamp type>) rather than a bare string literal, so the
+	// value keeps its timestamp type. A bare string breaks downstream binding when the
+	// constant is used as a typed argument (e.g. avg(TIMESTAMP) became avg(VARCHAR)).
+	auto scast = sexpr.mutable_cast();
+	scast->mutable_input()->mutable_literal()->set_string(dval.ToString());
+	*scast->mutable_type() = DuckToSubstraitType(dval.type());
 }
 
 void DuckDBToSubstrait::TransformInterval(const Value &dval, substrait::Expression &sexpr) {
@@ -305,9 +309,11 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 		TransformInterval(dval, sexpr);
 		break;
 	case LogicalTypeId::TIMESTAMP_TZ:
+		// Same typed-cast treatment as plain TIMESTAMP so the value keeps its type.
+		TransformTimestamp(dval, sexpr);
+		break;
 	case LogicalTypeId::TIME_TZ:
-		// No dedicated substrait literal for these; emit the canonical string form, as is
-		// already done for plain TIMESTAMP.
+		// No dedicated substrait literal; emit the canonical string form.
 		sexpr.mutable_literal()->set_string(dval.ToString());
 		break;
 	case LogicalTypeId::VARCHAR:
