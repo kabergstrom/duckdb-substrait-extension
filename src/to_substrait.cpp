@@ -304,6 +304,12 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 	case LogicalTypeId::INTERVAL:
 		TransformInterval(dval, sexpr);
 		break;
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIME_TZ:
+		// No dedicated substrait literal for these; emit the canonical string form, as is
+		// already done for plain TIMESTAMP.
+		sexpr.mutable_literal()->set_string(dval.ToString());
+		break;
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
 		TransformVarchar(dval, sexpr);
