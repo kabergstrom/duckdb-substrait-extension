@@ -300,6 +300,15 @@ static void VerifySubstraitRoundtrip(unique_ptr<LogicalOperator> &query_plan, Cl
 	} else if (substrait_result->type == QueryResultType::MATERIALIZED_RESULT) {
 		substrait_materialized = unique_ptr_cast<QueryResult, MaterializedQueryResult>(std::move(substrait_result));
 	}
+	// A non-deterministic plan (volatile functions, approximate or order-sensitive
+	// aggregates/windows used without ORDER BY) can legitimately yield different results on
+	// each execution, so the round-trip cannot be checked by result equality - even though
+	// the round-tripped plan is faithful. Treat these as equivalent here; enforcing
+	// determinism is opt-in via the verify_deterministic flag on get_substrait.
+	string ndet_reason;
+	if (!PlanIsDeterministic(*query_plan, ndet_reason)) {
+		return;
+	}
 	auto &actual_col_coll = actual_result->Collection();
 	auto &subs_col_coll = substrait_materialized->Collection();
 	string error_message;
