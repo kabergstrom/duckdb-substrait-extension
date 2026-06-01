@@ -2254,6 +2254,14 @@ substrait::Rel *DuckDBToSubstrait::TransformDistinct(LogicalOperator &dop) {
 		// DISTINCT with INTERSECT - use SetRel
 		return CreateSetOperation(*child_op, substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_INTERSECTION_PRIMARY);
 	default: {
+		// DISTINCT ON (targets) keeps one row per target group, chosen by an ORDER BY.
+		// It cannot be represented as the group-by-all-columns aggregate used for a plain
+		// DISTINCT without silently changing results, so reject it explicitly rather than
+		// emit a plan that dedups on the wrong key.
+		auto &ddistinct = dop.Cast<LogicalDistinct>();
+		if (ddistinct.distinct_type == DistinctType::DISTINCT_ON) {
+			throw NotImplementedException("DISTINCT ON is not yet supported by to_substrait");
+		}
 		// Standalone DISTINCT operation - use AggregateRel with grouping but no measures
 		// This handles cases like: SELECT DISTINCT col1, col2 FROM table
 		auto rel = make_uniq<substrait::Rel>();
