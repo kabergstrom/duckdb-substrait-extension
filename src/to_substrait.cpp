@@ -343,6 +343,20 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 		}
 		break;
 	}
+	case LogicalTypeId::MAP: {
+		// Match the convention used for map(keys, values) function calls: a single
+		// key/value pair whose key is the list of all keys and whose value is the list of
+		// all values. The consumer reconstructs map(keylist, valuelist) from that.
+		auto pair = sexpr.mutable_nested()->mutable_map()->add_key_values();
+		auto key_list = pair->mutable_key()->mutable_nested()->mutable_list();
+		auto val_list = pair->mutable_value()->mutable_nested()->mutable_list();
+		for (auto &entry : ListValue::GetChildren(dval)) {
+			auto &kv = StructValue::GetChildren(entry);
+			TransformConstant(kv[0], *key_list->add_values());
+			TransformConstant(kv[1], *val_list->add_values());
+		}
+		break;
+	}
 	default:
 		throw NotImplementedException("Consuming a value of type %s is not supported yet", duckdb_type.ToString());
 	}
