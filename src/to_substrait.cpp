@@ -506,6 +506,33 @@ void DuckDBToSubstrait::TransformBetweenExpression(Expression &dexpr, substrait:
 		throw InternalException("Not a between comparison expression");
 	}
 
+	if (!dcomp.lower_inclusive || !dcomp.upper_inclusive) {
+		// A plain substrait between() is inclusive on both ends. When a bound is
+		// exclusive (e.g. 'x >= a AND x < b'), emit and(cmp(x, a), cmp(x, b)) with the
+		// appropriate strict/non-strict comparisons instead.
+		auto and_fun = sexpr.mutable_scalar_function();
+		const char *lower_fn = dcomp.lower_inclusive ? "gte" : "gt";
+		const char *upper_fn = dcomp.upper_inclusive ? "lte" : "lt";
+		auto emit_cmp = [&](const char *fn, Expression &left, Expression &right, substrait::Expression &out) {
+			auto cmp = out.mutable_scalar_function();
+			vector<::substrait::Type> cmp_types;
+			TransformExpr(left, *cmp->add_arguments()->mutable_value(), 0);
+			cmp_types.emplace_back(DuckToSubstraitType(left.return_type));
+			TransformExpr(right, *cmp->add_arguments()->mutable_value(), 0);
+			cmp_types.emplace_back(DuckToSubstraitType(right.return_type));
+			cmp->set_function_reference(RegisterFunction(fn, cmp_types));
+			*cmp->mutable_output_type() = DuckToSubstraitType(LogicalType::BOOLEAN);
+		};
+		emit_cmp(lower_fn, *dcomp.input, *dcomp.lower, *and_fun->add_arguments()->mutable_value());
+		emit_cmp(upper_fn, *dcomp.input, *dcomp.upper, *and_fun->add_arguments()->mutable_value());
+		vector<::substrait::Type> and_types;
+		and_types.emplace_back(DuckToSubstraitType(LogicalType::BOOLEAN));
+		and_types.emplace_back(DuckToSubstraitType(LogicalType::BOOLEAN));
+		and_fun->set_function_reference(RegisterFunction("and", and_types));
+		*and_fun->mutable_output_type() = DuckToSubstraitType(dcomp.return_type);
+		return;
+	}
+
 	auto scalar_fun = sexpr.mutable_scalar_function();
 	vector<::substrait::Type> args_types;
 	args_types.emplace_back(DuckToSubstraitType(dcomp.input->return_type));
