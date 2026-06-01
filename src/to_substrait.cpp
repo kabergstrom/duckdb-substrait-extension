@@ -1870,6 +1870,14 @@ substrait::Type DuckDBToSubstrait::DuckToSubstraitType(const LogicalType &type, 
 		s_type.set_allocated_bool_(bool_type);
 		return s_type;
 	}
+	case LogicalTypeId::SQLNULL: {
+		// The untyped SQL NULL has no substrait equivalent; it only ever holds NULL, and
+		// DuckDB itself widens it to INTEGER. Map it to a (nullable) i32.
+		auto integral_type = new substrait::Type_I32;
+		integral_type->set_nullability(substrait::Type_Nullability::Type_Nullability_NULLABILITY_NULLABLE);
+		s_type.set_allocated_i32(integral_type);
+		return s_type;
+	}
 
 	case LogicalTypeId::TINYINT: {
 		auto integral_type = new substrait::Type_I8;
