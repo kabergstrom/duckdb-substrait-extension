@@ -1970,6 +1970,19 @@ substrait::Type DuckDBToSubstrait::DuckToSubstraitType(const LogicalType &type, 
 		s_type.set_allocated_list(list_type);
 		return s_type;
 	}
+	case LogicalTypeId::ARRAY: {
+		// Substrait has no fixed-size array type; represent it as a list of the element
+		// type (matching how ARRAY constant values are emitted as nested lists).
+		auto list_type = new substrait::Type_List;
+		list_type->set_nullability(type_nullability);
+
+		auto element_type = new substrait::Type();
+		*element_type = DuckToSubstraitType(ArrayType::GetChildType(type), column_statistics, not_null);
+		list_type->set_allocated_type(element_type);
+
+		s_type.set_allocated_list(list_type);
+		return s_type;
+	}
 	default:
 		throw NotImplementedException("Logical Type " + type.ToString() +
 		                              " not implemented as Substrait Schema Result.");
