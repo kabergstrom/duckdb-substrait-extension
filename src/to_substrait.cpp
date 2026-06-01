@@ -428,6 +428,24 @@ void DuckDBToSubstrait::TransformConstantExpression(Expression &dexpr, substrait
 void DuckDBToSubstrait::TransformComparisonExpression(Expression &dexpr, substrait::Expression &sexpr) {
 	auto &dcomp = dexpr.Cast<BoundComparisonExpression>();
 
+	if (dexpr.type == ExpressionType::COMPARE_DISTINCT_FROM) {
+		// Substrait has no IS DISTINCT FROM; emit not(is_not_distinct_from(a, b)).
+		auto not_fun = sexpr.mutable_scalar_function();
+		auto inner_fun = not_fun->add_arguments()->mutable_value()->mutable_scalar_function();
+		vector<::substrait::Type> cmp_arg_types;
+		cmp_arg_types.emplace_back(DuckToSubstraitType(dcomp.left->return_type));
+		cmp_arg_types.emplace_back(DuckToSubstraitType(dcomp.right->return_type));
+		inner_fun->set_function_reference(RegisterFunction("is_not_distinct_from", cmp_arg_types));
+		TransformExpr(*dcomp.left, *inner_fun->add_arguments()->mutable_value(), 0);
+		TransformExpr(*dcomp.right, *inner_fun->add_arguments()->mutable_value(), 0);
+		*inner_fun->mutable_output_type() = DuckToSubstraitType(dcomp.return_type);
+		vector<::substrait::Type> not_arg_types;
+		not_arg_types.emplace_back(DuckToSubstraitType(LogicalType::BOOLEAN));
+		not_fun->set_function_reference(RegisterFunction("not", not_arg_types));
+		*not_fun->mutable_output_type() = DuckToSubstraitType(dcomp.return_type);
+		return;
+	}
+
 	string fname;
 	switch (dexpr.type) {
 	case ExpressionType::COMPARE_EQUAL:
@@ -629,6 +647,7 @@ void DuckDBToSubstrait::TransformExpr(Expression &dexpr, substrait::Expression &
 	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
 	case ExpressionType::COMPARE_NOTEQUAL:
 	case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+	case ExpressionType::COMPARE_DISTINCT_FROM:
 		TransformComparisonExpression(dexpr, sexpr);
 		break;
 	case ExpressionType::COMPARE_BETWEEN:
