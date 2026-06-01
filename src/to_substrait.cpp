@@ -253,6 +253,9 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 	case LogicalTypeId::DECIMAL:
 		TransformDecimal(dval, sexpr);
 		break;
+	case LogicalTypeId::TINYINT:
+		sexpr.mutable_literal()->set_i8(dval.GetValue<int8_t>());
+		break;
 	case LogicalTypeId::INTEGER:
 		TransformInteger(dval, sexpr);
 		break;
