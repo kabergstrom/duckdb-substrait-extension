@@ -316,6 +316,14 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 		// No dedicated substrait literal; emit the canonical string form.
 		sexpr.mutable_literal()->set_string(dval.ToString());
 		break;
+	case LogicalTypeId::UUID: {
+		// No substrait uuid literal; emit cast(<string> AS UUID) (the UUID type itself
+		// round-trips) so the value keeps its type.
+		auto scast = sexpr.mutable_cast();
+		scast->mutable_input()->mutable_literal()->set_string(dval.ToString());
+		*scast->mutable_type() = DuckToSubstraitType(dval.type());
+		break;
+	}
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
 		TransformVarchar(dval, sexpr);
