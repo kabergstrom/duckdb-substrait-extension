@@ -256,6 +256,17 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 	case LogicalTypeId::TINYINT:
 		sexpr.mutable_literal()->set_i8(dval.GetValue<int8_t>());
 		break;
+	// Substrait has no unsigned integer literals; upcast to the next wider signed type,
+	// matching the unsigned handling in DuckToSubstraitType.
+	case LogicalTypeId::UTINYINT:
+		sexpr.mutable_literal()->set_i16(dval.GetValue<int16_t>());
+		break;
+	case LogicalTypeId::USMALLINT:
+		sexpr.mutable_literal()->set_i32(dval.GetValue<int32_t>());
+		break;
+	case LogicalTypeId::UINTEGER:
+		sexpr.mutable_literal()->set_i64(dval.GetValue<int64_t>());
+		break;
 	case LogicalTypeId::INTEGER:
 		TransformInteger(dval, sexpr);
 		break;
