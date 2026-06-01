@@ -267,6 +267,16 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 	case LogicalTypeId::UINTEGER:
 		sexpr.mutable_literal()->set_i64(dval.GetValue<int64_t>());
 		break;
+	case LogicalTypeId::UBIGINT: {
+		// uint64 does not fit a signed i64; emit as decimal(38,0), matching the
+		// UBIGINT -> decimal mapping in DuckToSubstraitType. Build the hugeint by hand
+		// because hugeint_t(int64_t) would sign-extend a large unsigned value.
+		hugeint_t as_hugeint;
+		as_hugeint.lower = dval.GetValue<uint64_t>();
+		as_hugeint.upper = 0;
+		TransformHugeInt(Value::HUGEINT(as_hugeint), sexpr);
+		break;
+	}
 	case LogicalTypeId::INTEGER:
 		TransformInteger(dval, sexpr);
 		break;
