@@ -273,13 +273,25 @@ static unique_ptr<TableRef> SubstraitBindReplace(ClientContext &context, TableFu
 		throw BinderException("from_substrait cannot be called with a NULL parameter");
 	}
 	string serialized = input.inputs[0].GetValueUnsafe<string>();
-	// Create a new connection to avoid deadlock with the locked context
+	// Create a new connection to avoid deadlock with the locked context.
 	auto con = Connection(*context.db);
-	auto plan = SubstraitPlanToDuckDBRel(con.context, serialized, is_json);
-	if (!plan.get()->IsReadOnly()) {
-		return nullptr;
+	// Begin a transaction so that resolving table scans during relation construction
+	// can see tables in attached catalogs (e.g. DuckLake), not only the default one.
+	// Catalog lookups require an active transaction.
+	con.BeginTransaction();
+	try {
+		auto plan = SubstraitPlanToDuckDBRel(con.context, serialized, is_json);
+		if (!plan.get()->IsReadOnly()) {
+			con.Commit();
+			return nullptr;
+		}
+		auto table_ref = plan->GetTableRef();
+		con.Commit();
+		return table_ref;
+	} catch (...) {
+		con.Rollback();
+		throw;
 	}
-	return plan->GetTableRef();
 }
 
 static unique_ptr<TableRef> FromSubstraitBindReplace(ClientContext &context, TableFunctionBindInput &input) {
@@ -305,8 +317,18 @@ static unique_ptr<FunctionData> SubstraitBind(ClientContext &context, TableFunct
 		throw BinderException("from_substrait cannot be called with a NULL parameter");
 	}
 	string serialized = input.inputs[0].GetValueUnsafe<string>();
-	// Use the connection's context to avoid deadlock with the locked context
-	result->plan = SubstraitPlanToDuckDBRel(result->conn->context, serialized, is_json);
+	// Use the connection's context to avoid deadlock with the locked context.
+	// Begin a transaction first: resolving table scans during relation construction
+	// needs an active transaction to see tables in attached catalogs (e.g. DuckLake),
+	// not only the default catalog.
+	result->conn->BeginTransaction();
+	try {
+		result->plan = SubstraitPlanToDuckDBRel(result->conn->context, serialized, is_json);
+	} catch (...) {
+		result->conn->Rollback();
+		throw;
+	}
+	result->conn->Commit();
 	for (auto &column : result->plan->Columns()) {
 		return_types.emplace_back(column.Type());
 		names.emplace_back(column.Name());

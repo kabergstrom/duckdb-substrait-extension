@@ -1905,10 +1905,25 @@ set<idx_t> GetNotNullConstraintCol(const TableCatalogEntry &tbl) {
 	return not_null;
 }
 
-void DuckDBToSubstrait::TransformTableScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget) const {
-	auto &table_scan_bind_data = dget.bind_data->Cast<TableScanBindData>();
-	auto &table = table_scan_bind_data.table;
-	sget->mutable_named_table()->add_names(table.name);
+void DuckDBToSubstrait::TransformTableScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget,
+                                                      BindInfo &bind_info) const {
+	// The concrete bind_data type depends on the scan function. The built-in DuckDB table
+	// scan uses TableScanBindData, but other scan providers (e.g. DuckLake) report
+	// ScanType::TABLE while using their own bind_data. Resolve the table through the
+	// BindInfo, which always carries the TableCatalogEntry for table scans, instead of
+	// blindly casting bind_data.
+	if (!bind_info.table) {
+		throw NotImplementedException("This Table Scan Type is not yet supported by the to_substrait function "
+		                              "because it does not expose an associated table");
+	}
+	auto &table = *bind_info.table;
+	// Emit a fully-qualified name (catalog, schema, table) so the plan can round-trip
+	// scans of tables that live outside the default catalog/schema (e.g. attached
+	// catalogs such as DuckLake). The consumer accepts 1-, 2-, or 3-element names.
+	auto named_table = sget->mutable_named_table();
+	named_table->add_names(table.schema.catalog.GetName());
+	named_table->add_names(table.schema.name);
+	named_table->add_names(table.name);
 	auto base_schema = new substrait::NamedStruct();
 	auto type_info = new substrait::Type_Struct();
 	type_info->set_nullability(substrait::Type_Nullability_NULLABILITY_REQUIRED);
@@ -1920,7 +1935,10 @@ void DuckDBToSubstrait::TransformTableScanToSubstrait(LogicalGet &dget, substrai
 		for (auto &name : depth_names) {
 			base_schema->add_names(name);
 		}
-		auto column_statistics = dget.function.statistics(context, &table_scan_bind_data, i);
+		unique_ptr<BaseStatistics> column_statistics;
+		if (dget.function.statistics) {
+			column_statistics = dget.function.statistics(context, dget.bind_data.get(), i);
+		}
 		bool not_null = not_null_constraint.find(i) != not_null_constraint.end();
 		auto new_type = type_info->add_types();
 		*new_type = DuckToSubstraitType(cur_type, column_statistics.get(), not_null);
@@ -2067,7 +2085,7 @@ substrait::Rel *DuckDBToSubstrait::TransformGet(LogicalOperator &dop) {
 	// Add Table Schema
 	switch (bind_info.type) {
 	case ScanType::TABLE:
-		TransformTableScanToSubstrait(dget, sget);
+		TransformTableScanToSubstrait(dget, sget, bind_info);
 		break;
 	case ScanType::PARQUET:
 		TransformParquetScanToSubstrait(dget, sget, bind_info, *dget.bind_data);

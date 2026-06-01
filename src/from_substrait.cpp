@@ -782,15 +782,16 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformAggregateOp(const substrait::Re
 
 	return make_shared_ptr<AggregateRelation>(input_rel, std::move(expressions), std::move(group_node));
 }
-unique_ptr<TableDescription> TableInfo(ClientContext &context, const string &schema_name, const string &table_name) {
+unique_ptr<TableDescription> TableInfo(ClientContext &context, const string &catalog_name, const string &schema_name,
+                                       const string &table_name) {
 	// obtain the table info
-	auto table = Catalog::GetEntry<TableCatalogEntry>(context, INVALID_CATALOG, schema_name, table_name,
+	auto table = Catalog::GetEntry<TableCatalogEntry>(context, catalog_name, schema_name, table_name,
 	                                                  OnEntryNotFound::RETURN_NULL);
 	if (!table) {
 		return {};
 	}
 	// write the table info to the result
-	auto result = make_uniq<TableDescription>(INVALID_CATALOG, schema_name, table_name);
+	auto result = make_uniq<TableDescription>(catalog_name, schema_name, table_name);
 	for (auto &column : table->GetColumns().Logical()) {
 		result->columns.emplace_back(column.Copy());
 	}
@@ -802,10 +803,25 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformReadOp(const substrait::Rel &so
 	shared_ptr<Relation> scan;
 	auto context_wrapper = make_shared_ptr<RelationContextWrapper>(context);
 	if (sget.has_named_table()) {
-		auto table_name = sget.named_table().names(0);
+		// Names are emitted most-qualified first. Accept 1 (table), 2 (schema, table),
+		// or 3 (catalog, schema, table) elements; default the missing outer parts.
+		auto &table_names = sget.named_table().names();
+		string catalog_name = INVALID_CATALOG;
+		string schema_name = DEFAULT_SCHEMA;
+		string table_name;
+		if (table_names.size() >= 3) {
+			catalog_name = table_names.Get(table_names.size() - 3);
+			schema_name = table_names.Get(table_names.size() - 2);
+			table_name = table_names.Get(table_names.size() - 1);
+		} else if (table_names.size() == 2) {
+			schema_name = table_names.Get(0);
+			table_name = table_names.Get(1);
+		} else {
+			table_name = table_names.Get(0);
+		}
 		// If we can't find a table with that name, let's try a view.
 		try {
-			auto table_info = TableInfo(*context, DEFAULT_SCHEMA, table_name);
+			auto table_info = TableInfo(*context, catalog_name, schema_name, table_name);
 			if (!table_info) {
 				throw CatalogException("Table '%s' does not exist!", table_name);
 			}
@@ -817,10 +833,10 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformReadOp(const substrait::Rel &so
 			}
 		} catch (...) {
 			if (acquire_lock) {
-				scan = make_shared_ptr<ViewRelation>(context, DEFAULT_SCHEMA, table_name);
+				scan = make_shared_ptr<ViewRelation>(context, schema_name, table_name);
 
 			} else {
-				scan = make_shared_ptr<ViewRelation>(context_wrapper, DEFAULT_SCHEMA, table_name);
+				scan = make_shared_ptr<ViewRelation>(context_wrapper, schema_name, table_name);
 			}
 		}
 	} else if (sget.has_local_files()) {

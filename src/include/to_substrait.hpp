@@ -84,7 +84,7 @@ private:
 	static bool IsPassthroughProjection(LogicalProjection &dproj, idx_t child_column_count, bool &needs_output_mapping);
 	//! Methods to transform different LogicalGet Types (e.g., Table, Parquet)
 	//! To Substrait;
-	void TransformTableScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget) const;
+	void TransformTableScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget, BindInfo &bind_info) const;
 	void TransformParquetScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget, BindInfo &bind_info,
 	                                     const FunctionData &bind_data) const;
 
