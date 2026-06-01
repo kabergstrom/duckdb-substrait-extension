@@ -1409,6 +1409,13 @@ substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop)
 		if (daexpr.filter) {
 			TransformExpr(*daexpr.filter, *smeasure->mutable_filter());
 		}
+		// Preserve an aggregate ORDER BY (e.g. string_agg(x ORDER BY y)); without it the
+		// aggregate sees rows in an arbitrary order and produces a different result.
+		if (daexpr.order_bys) {
+			for (auto &order_node : daexpr.order_bys->orders) {
+				TransformOrder(order_node, *smeas->add_sorts());
+			}
+		}
 	}
 	
 	// Transform GROUPING() function calls

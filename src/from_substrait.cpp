@@ -788,8 +788,17 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformAggregateOp(const substrait::Re
 			if (smeas.has_filter()) {
 				filter_expr = TransformExpr(smeas.filter());
 			}
+			// Restore an aggregate ORDER BY (e.g. string_agg(x ORDER BY y)).
+			unique_ptr<OrderModifier> order_mod;
+			if (s_aggr_function.sorts_size() > 0) {
+				order_mod = make_uniq<OrderModifier>();
+				for (auto &sortf : s_aggr_function.sorts()) {
+					order_mod->orders.push_back(TransformOrder(sortf));
+				}
+			}
 			expressions.push_back(make_uniq<FunctionExpression>(RemapFunctionName(function_name), std::move(children),
-			                                                    std::move(filter_expr), nullptr, is_distinct));
+			                                                    std::move(filter_expr), std::move(order_mod),
+			                                                    is_distinct));
 		}
 	}
 
