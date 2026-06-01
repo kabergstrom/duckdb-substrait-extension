@@ -179,7 +179,18 @@ static void VerifySubstraitRoundtrip(unique_ptr<LogicalOperator> &query_plan, Cl
 	auto actual_result = con.Query(data.query);
 	auto con_2 = Connection(*context.db);
 	InheritSearchPath(context, *con_2.context);
-	auto sub_relation = SubstraitPlanToDuckDBRel(con_2.context, serialized, is_json, true);
+	// Building the relation resolves table scans, which needs an active transaction to
+	// see tables in attached catalogs; commit once the relation (and its column info) is
+	// built, then execute normally.
+	con_2.BeginTransaction();
+	shared_ptr<Relation> sub_relation;
+	try {
+		sub_relation = SubstraitPlanToDuckDBRel(con_2.context, serialized, is_json, true);
+	} catch (...) {
+		con_2.Rollback();
+		throw;
+	}
+	con_2.Commit();
 	auto substrait_result = sub_relation->Execute();
 	substrait_result->names = actual_result->names;
 	unique_ptr<MaterializedQueryResult> substrait_materialized;
