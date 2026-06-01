@@ -648,6 +648,17 @@ void DuckDBToSubstrait::TransformExpr(Expression &dexpr, substrait::Expression &
 	case ExpressionType::COMPARE_IN:
 		TransformInExpression(dexpr, sexpr);
 		break;
+	case ExpressionType::COMPARE_NOT_IN: {
+		// Substrait has no native NOT IN; emit not(value IN list), which is logically
+		// equivalent (including three-valued NULL semantics).
+		auto scalar_fun = sexpr.mutable_scalar_function();
+		TransformInExpression(dexpr, *scalar_fun->add_arguments()->mutable_value());
+		vector<::substrait::Type> not_arg_types;
+		not_arg_types.emplace_back(DuckToSubstraitType(LogicalType::BOOLEAN));
+		scalar_fun->set_function_reference(RegisterFunction("not", not_arg_types));
+		*scalar_fun->mutable_output_type() = DuckToSubstraitType(dexpr.return_type);
+		break;
+	}
 	case ExpressionType::OPERATOR_IS_NULL:
 		TransformIsNullExpression(dexpr, sexpr, col_offset);
 		break;
