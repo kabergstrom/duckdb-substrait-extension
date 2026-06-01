@@ -426,7 +426,9 @@ unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformCastExpr(const substrai
 	const auto &scast = sexpr.cast();
 	auto cast_type = SubstraitToDuckType(scast.type());
 	auto cast_child = TransformExpr(scast.input());
-	return make_uniq<CastExpression>(cast_type, std::move(cast_child));
+	bool try_cast =
+	    scast.failure_behavior() == substrait::Expression_Cast_FailureBehavior_FAILURE_BEHAVIOR_RETURN_NULL;
+	return make_uniq<CastExpression>(cast_type, std::move(cast_child), try_cast);
 }
 
 unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformInExpr(const substrait::Expression &sexpr) {
