@@ -461,12 +461,17 @@ void DuckDBToSubstrait::TransformFunctionExpression(Expression &dexpr, substrait
 	// with the lambda parameter encoded as a marker inside the body. Only simple lambdas are
 	// supported (single parameter, no index parameter, no captured outer columns); anything
 	// else is rejected so the caller treats it as a clean cache boundary.
-	bool is_list_lambda = function_name == "list_transform" || function_name == "list_filter" ||
-	                      function_name == "array_transform" || function_name == "array_filter" ||
-	                      function_name == "list_apply";
-	if (is_list_lambda && dfun.bind_info) {
+	bool is_single_param_lambda = function_name == "list_transform" || function_name == "list_filter" ||
+	                              function_name == "array_transform" || function_name == "array_filter" ||
+	                              function_name == "list_apply";
+	bool is_multi_param_lambda = function_name == "list_reduce" || function_name == "array_reduce";
+	if ((is_single_param_lambda || is_multi_param_lambda) && dfun.bind_info) {
 		auto &bind = dfun.bind_info->Cast<ListLambdaBindData>();
-		bool simple = bind.lambda_expr && !bind.has_index && dfun.children.size() == 1;
+		// Only single-parameter lambdas with no index parameter and no captured outer
+		// columns (which would appear as extra children) can be represented. Everything else
+		// - multi-parameter lambdas (list_reduce), an index parameter (x, i -> ...),
+		// captures, etc. - is rejected so the caller treats it as a clean cache boundary.
+		bool simple = is_single_param_lambda && bind.lambda_expr && !bind.has_index && dfun.children.size() == 1;
 		if (!simple) {
 			throw NotImplementedException("Only simple single-parameter lambdas without captures are supported by "
 			                              "to_substrait (function '" +
