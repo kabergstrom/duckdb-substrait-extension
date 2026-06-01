@@ -1624,6 +1624,16 @@ substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop)
 		}
 		auto &daexpr = dmeas->Cast<BoundAggregateExpression>();
 
+		// Some aggregates carry result-affecting configuration in their bind data rather
+		// than as arguments (e.g. bitstring_agg's min/max range). Those parameters are not
+		// representable, so emitting the aggregate would silently change results on a
+		// round-trip (a materialization/caching hazard). Reject them as a clean boundary.
+		if (daexpr.function.name == "bitstring_agg") {
+			throw NotImplementedException("Aggregate '" + daexpr.function.name +
+			                              "' carries non-representable parameters in its bind data and is not "
+			                              "supported by to_substrait");
+		}
+
 		*smeas->mutable_output_type() = DuckToSubstraitType(daexpr.return_type);
 		vector<::substrait::Type> args_types;
 		for (auto &darg : daexpr.children) {
