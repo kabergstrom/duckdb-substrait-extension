@@ -459,18 +459,12 @@ unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformNested(const substrait:
 
 	} else if (nested_expression.has_map()) {
 		auto &map_expression = nested_expression.map();
-		// DuckDB's map() constructor takes a list of keys and a list of values, not an
-		// alternating key/value argument list.
-		vector<unique_ptr<ParsedExpression>> keys;
-		vector<unique_ptr<ParsedExpression>> values;
+		vector<unique_ptr<ParsedExpression>> children;
 		for (auto &key_value_pair : map_expression.key_values()) {
-			keys.emplace_back(TransformExpr(key_value_pair.key()));
-			values.emplace_back(TransformExpr(key_value_pair.value()));
+			children.emplace_back(TransformExpr(key_value_pair.key()));
+			children.emplace_back(TransformExpr(key_value_pair.value()));
 		}
-		vector<unique_ptr<ParsedExpression>> map_args;
-		map_args.emplace_back(make_uniq<FunctionExpression>("list_value", std::move(keys)));
-		map_args.emplace_back(make_uniq<FunctionExpression>("list_value", std::move(values)));
-		return make_uniq<FunctionExpression>("map", std::move(map_args));
+		return make_uniq<FunctionExpression>("map", std::move(children));
 
 	} else {
 		throw NotImplementedException("Substrait nested expression is not yet implemented.");
