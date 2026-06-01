@@ -233,6 +233,16 @@ unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformScalarFunctionExpr(cons
 			enum_expressions.push_back(enum_str);
 		}
 	}
+	// Lambda markers emitted by the producer for simple single-parameter list lambdas.
+	if (function_name == "__substrait_lambda_param__") {
+		return make_uniq<ColumnRefExpression>("x");
+	}
+	if (function_name == "__substrait_lambda__") {
+		// The single child is the lambda body (with the parameter already mapped to 'x');
+		// wrap it in a parser LambdaExpression (x -> body) so DuckDB re-binds the lambda.
+		return make_uniq<LambdaExpression>(make_uniq_base<ParsedExpression, ColumnRefExpression>("x"),
+		                                   std::move(children[0]));
+	}
 	// string compare galore
 	// TODO simplify this
 	if (function_name == "and") {

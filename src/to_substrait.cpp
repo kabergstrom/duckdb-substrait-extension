@@ -6,6 +6,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/execution/index/art/art_key.hpp"
 #include "duckdb/function/table/table_scan.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
@@ -392,6 +393,16 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 void DuckDBToSubstrait::TransformBoundRefExpression(Expression &dexpr, substrait::Expression &sexpr,
                                                     uint64_t col_offset) {
 	auto &dref = dexpr.Cast<BoundReferenceExpression>();
+	if (in_lambda_body) {
+		// Inside a simple (single-parameter, no-capture) lambda body the only bound
+		// reference is the lambda parameter; emit it as a 0-argument marker the consumer
+		// maps back to the lambda parameter.
+		auto param_fun = sexpr.mutable_scalar_function();
+		vector<::substrait::Type> no_args;
+		param_fun->set_function_reference(RegisterFunction("__substrait_lambda_param__", no_args));
+		*param_fun->mutable_output_type() = DuckToSubstraitType(dref.return_type);
+		return;
+	}
 	CreateFieldRef(&sexpr, dref.index + col_offset);
 }
 
@@ -443,6 +454,42 @@ void DuckDBToSubstrait::TransformFunctionExpression(Expression &dexpr, substrait
 		auto value = child_value->mutable_value();
 		TransformExpr(*dfun.children[0], *key);
 		TransformExpr(*dfun.children[1], *value);
+		return;
+	}
+	// Single-parameter list lambdas (list_transform/list_filter and aliases): the lambda is
+	// not a child but lives in the bind data. Emit list_fn(list, __substrait_lambda__(body)),
+	// with the lambda parameter encoded as a marker inside the body. Only simple lambdas are
+	// supported (single parameter, no index parameter, no captured outer columns); anything
+	// else is rejected so the caller treats it as a clean cache boundary.
+	bool is_list_lambda = function_name == "list_transform" || function_name == "list_filter" ||
+	                      function_name == "array_transform" || function_name == "array_filter" ||
+	                      function_name == "list_apply";
+	if (is_list_lambda && dfun.bind_info) {
+		auto &bind = dfun.bind_info->Cast<ListLambdaBindData>();
+		bool simple = bind.lambda_expr && !bind.has_index && dfun.children.size() == 1;
+		if (!simple) {
+			throw NotImplementedException("Only simple single-parameter lambdas without captures are supported by "
+			                              "to_substrait (function '" +
+			                              function_name + "')");
+		}
+		auto sfun = sexpr.mutable_scalar_function();
+		vector<::substrait::Type> args_types;
+		auto list_arg = sfun->add_arguments();
+		TransformExpr(*dfun.children[0], *list_arg->mutable_value(), col_offset);
+		args_types.emplace_back(DuckToSubstraitType(dfun.children[0]->return_type));
+
+		auto lambda_arg = sfun->add_arguments();
+		auto lambda_marker = lambda_arg->mutable_value()->mutable_scalar_function();
+		in_lambda_body = true;
+		TransformExpr(*bind.lambda_expr, *lambda_marker->add_arguments()->mutable_value());
+		in_lambda_body = false;
+		vector<::substrait::Type> marker_types {DuckToSubstraitType(bind.lambda_expr->return_type)};
+		lambda_marker->set_function_reference(RegisterFunction("__substrait_lambda__", marker_types));
+		*lambda_marker->mutable_output_type() = DuckToSubstraitType(bind.lambda_expr->return_type);
+		args_types.emplace_back(DuckToSubstraitType(bind.lambda_expr->return_type));
+
+		sfun->set_function_reference(RegisterFunction(RemapFunctionName(function_name), args_types));
+		*sfun->mutable_output_type() = DuckToSubstraitType(dfun.return_type);
 		return;
 	}
 	auto sfun = sexpr.mutable_scalar_function();

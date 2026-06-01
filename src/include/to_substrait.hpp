@@ -107,7 +107,7 @@ private:
 
 	//! Methods to transform a DuckDB Expression to a Substrait Expression
 	void TransformExpr(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset = 0);
-	static void TransformBoundRefExpression(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset);
+	void TransformBoundRefExpression(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset);
 	void TransformCastExpression(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset);
 	void TransformFunctionExpression(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset);
 	void TransformConstantExpression(Expression &dexpr, substrait::Expression &sexpr);
@@ -187,6 +187,10 @@ private:
 	//! Register a DuckDB type with no native substrait representation as an extension
 	//! (user-defined) type keyed by its string form; returns its type anchor.
 	uint32_t RegisterType(const string &type_name);
+
+	//! True while transforming a (simple) lambda body, so the bound reference to the single
+	//! lambda parameter is emitted as a marker instead of a plain column reference.
+	bool in_lambda_body = false;
 
 	//! Variables used to register functions
 	unordered_map<string, uint64_t> functions_map;
