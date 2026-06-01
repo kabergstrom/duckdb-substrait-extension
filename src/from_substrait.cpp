@@ -451,13 +451,17 @@ LogicalType SubstraitToDuckDB::SubstraitToDuckType(const substrait::Type &s_type
 		return LogicalType::MAP(key_type, value_type);
 	}
 	case substrait::Type::KindCase::kStruct: {
+		// Substrait's Type.Struct is positional with no field names. Named structs are emitted by
+		// the producer as extension (user-defined) types, so a bare positional struct here is a
+		// genuinely unnamed struct: reconstruct it as such (empty field names) rather than
+		// inventing f0/f1 names, which would break positional casts to it (e.g. the internal
+		// cast in map_from_entries) by turning an unnamed target into a name-mismatched one.
 		auto &s_struct_type = s_type.struct_();
 		child_list_t<LogicalType> children;
 
 		for (idx_t i = 0; i < s_struct_type.types_size(); i++) {
-			auto field_name = "f" + std::to_string(i);
 			auto field_type = SubstraitToDuckType(s_struct_type.types(i));
-			children.push_back(make_pair(field_name, field_type));
+			children.push_back(make_pair("", field_type));
 		}
 
 		return LogicalType::STRUCT(children);
