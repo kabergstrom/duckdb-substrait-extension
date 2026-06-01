@@ -22,6 +22,11 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #endif
 
 namespace duckdb {
@@ -37,6 +42,94 @@ static void InheritSearchPath(ClientContext &from, ClientContext &to) {
 	}
 }
 
+//! Flags a bound plan as non-deterministic (unsafe to materialize/cache) when it contains
+//! volatile functions, approximate or order-sensitive aggregates without an explicit ORDER
+//! BY, or order-sensitive window functions without an ORDER BY. Conservative: it errs toward
+//! "non-deterministic" so a caller never caches a subgraph whose result can vary.
+class DeterminismVisitor : public LogicalOperatorVisitor {
+public:
+	bool deterministic = true;
+	string reason;
+
+	static bool IsApproximateAggregate(const string &name) {
+		static const case_insensitive_set_t approx {"approx_count_distinct", "approx_quantile", "approx_top_k",
+		                                             "reservoir_quantile"};
+		return approx.find(name) != approx.end();
+	}
+	static bool IsOrderSensitiveAggregate(const string &name) {
+		static const case_insensitive_set_t ordered {"first",     "last",    "arbitrary", "any_value", "string_agg",
+		                                             "group_concat", "listagg", "list",      "array_agg"};
+		return ordered.find(name) != ordered.end();
+	}
+	static bool IsOrderSensitiveWindow(ExpressionType type) {
+		switch (type) {
+		case ExpressionType::WINDOW_ROW_NUMBER:
+		case ExpressionType::WINDOW_RANK:
+		case ExpressionType::WINDOW_RANK_DENSE:
+		case ExpressionType::WINDOW_PERCENT_RANK:
+		case ExpressionType::WINDOW_CUME_DIST:
+		case ExpressionType::WINDOW_NTILE:
+		case ExpressionType::WINDOW_LEAD:
+		case ExpressionType::WINDOW_LAG:
+		case ExpressionType::WINDOW_FIRST_VALUE:
+		case ExpressionType::WINDOW_LAST_VALUE:
+		case ExpressionType::WINDOW_NTH_VALUE:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	void Flag(const string &msg) {
+		if (deterministic) {
+			deterministic = false;
+			reason = msg;
+		}
+	}
+
+	void VisitExpression(unique_ptr<Expression> *expression) override {
+		auto &expr = **expression;
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::BOUND_FUNCTION: {
+			auto &f = expr.Cast<BoundFunctionExpression>();
+			if (f.function.stability != FunctionStability::CONSISTENT) {
+				Flag("non-deterministic function '" + f.function.name + "'");
+			}
+			break;
+		}
+		case ExpressionClass::BOUND_AGGREGATE: {
+			auto &a = expr.Cast<BoundAggregateExpression>();
+			if (a.function.stability != FunctionStability::CONSISTENT) {
+				Flag("non-deterministic aggregate '" + a.function.name + "'");
+			} else if (IsApproximateAggregate(a.function.name)) {
+				Flag("approximate aggregate '" + a.function.name + "'");
+			} else if (IsOrderSensitiveAggregate(a.function.name) && !a.order_bys) {
+				Flag("order-sensitive aggregate '" + a.function.name + "' used without ORDER BY");
+			}
+			break;
+		}
+		case ExpressionClass::BOUND_WINDOW: {
+			auto &w = expr.Cast<BoundWindowExpression>();
+			if (IsOrderSensitiveWindow(w.type) && w.orders.empty()) {
+				Flag("order-sensitive window function used without ORDER BY");
+			}
+			break;
+		}
+		default:
+			break;
+		}
+		VisitExpressionChildren(expr);
+	}
+};
+
+//! Returns true if the bound plan is safe to materialize/cache; on false, sets `reason`.
+static bool PlanIsDeterministic(LogicalOperator &plan, string &reason) {
+	DeterminismVisitor visitor;
+	visitor.VisitOperator(plan);
+	reason = visitor.reason;
+	return visitor.deterministic;
+}
+
 void do_nothing(ClientContext *) {
 }
 
@@ -46,6 +139,8 @@ struct ToSubstraitFunctionData : public TableFunctionData {
 	bool enable_optimizer = false;
 	//! We will fail the conversion on possible warnings
 	bool strict = false;
+	//! Fail the conversion if the plan is not safe to materialize/cache (non-deterministic)
+	bool verify_deterministic = false;
 	bool finished = false;
 	//! Original options from the connection
 	ClientConfig original_config;
@@ -127,6 +222,9 @@ static void SetOptions(ToSubstraitFunctionData &function, const ClientConfig &co
 		}
 		if (loption == "strict") {
 			function.strict = BooleanValue::Get(param.second);
+		}
+		if (loption == "verify_deterministic") {
+			function.verify_deterministic = BooleanValue::Get(param.second);
 		}
 	}
 	if (!optimizer_option_set) {
@@ -235,6 +333,12 @@ static void ToSubFunctionInternal(ClientContext &context, ToSubstraitFunctionDat
                                   unique_ptr<LogicalOperator> &query_plan, string &serialized) {
 	output.SetCardinality(1);
 	query_plan = data.ExtractPlan(context);
+	if (data.verify_deterministic) {
+		string reason;
+		if (!PlanIsDeterministic(*query_plan, reason)) {
+			throw InvalidInputException("Plan is not safe to materialize/cache (non-deterministic): %s", reason);
+		}
+	}
 	auto transformer_d2s = DuckDBToSubstrait(context, *query_plan, data.strict);
 	serialized = transformer_d2s.SerializeToString();
 	output.SetValue(0, 0, Value::BLOB_RAW(serialized));
@@ -244,8 +348,13 @@ static void ToJsonFunctionInternal(ClientContext &context, ToSubstraitFunctionDa
                                    unique_ptr<LogicalOperator> &query_plan, string &serialized) {
 	output.SetCardinality(1);
 	query_plan = data.ExtractPlan(context);
+	if (data.verify_deterministic) {
+		string reason;
+		if (!PlanIsDeterministic(*query_plan, reason)) {
+			throw InvalidInputException("Plan is not safe to materialize/cache (non-deterministic): %s", reason);
+		}
+	}
 	auto transformer_d2s = DuckDBToSubstrait(context, *query_plan, data.strict);
-	;
 	serialized = transformer_d2s.SerializeToJson();
 	output.SetValue(0, 0, serialized);
 }
@@ -395,6 +504,7 @@ void InitializeGetSubstrait(const Connection &con) {
 	TableFunction to_sub_func("get_substrait", {LogicalType::VARCHAR}, ToSubFunction, ToSubstraitBind);
 	to_sub_func.named_parameters["enable_optimizer"] = LogicalType::BOOLEAN;
 	to_sub_func.named_parameters["strict"] = LogicalType::BOOLEAN;
+	to_sub_func.named_parameters["verify_deterministic"] = LogicalType::BOOLEAN;
 	CreateTableFunctionInfo to_sub_info(to_sub_func);
 	catalog.CreateTableFunction(*con.context, to_sub_info);
 }
@@ -406,6 +516,8 @@ void InitializeGetSubstraitJSON(const Connection &con) {
 	TableFunction get_substrait_json("get_substrait_json", {LogicalType::VARCHAR}, ToJsonFunction, ToJsonBind);
 
 	get_substrait_json.named_parameters["enable_optimizer"] = LogicalType::BOOLEAN;
+	get_substrait_json.named_parameters["strict"] = LogicalType::BOOLEAN;
+	get_substrait_json.named_parameters["verify_deterministic"] = LogicalType::BOOLEAN;
 	CreateTableFunctionInfo get_substrait_json_info(get_substrait_json);
 	catalog.CreateTableFunction(*con.context, get_substrait_json_info);
 }
