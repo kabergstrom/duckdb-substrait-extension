@@ -20,10 +20,10 @@ CALL from_substrait_json('{"version":{"minorNumber":29, "producer":"substrait-go
 123
 
 # i16
-statement error
+query I
 CALL from_substrait_json('{"version":{"minorNumber":29, "producer":"substrait-go"}, "relations":[{"root":{"input":{"project":{"common":{"direct":{}}, "input":{"read":{"common":{"direct":{}}, "baseSchema":{"struct":{"nullability":"NULLABILITY_REQUIRED"}}, "virtualTable":{"expressions":[{}]}}}, "expressions":[{"literal":{"i16":123, "nullable":true}}]}}, "names":["?column?"]}}]}')
 ----
-Not implemented Error: literals of this type are not implemented: i16
+123
 
 # i32
 query I
