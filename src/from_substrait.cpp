@@ -624,6 +624,20 @@ OrderByNode SubstraitToDuckDB::TransformOrder(const substrait::SortField &sordf)
 	return {dordertype, dnullorder, TransformExpr(sordf.expr())};
 }
 
+// Reads the DuckDB JoinRefType tag the producer stashed in a rel's
+// common.advanced_extension.enhancement (used for ref types substrait has no native type for,
+// e.g. ASOF / POSITIONAL). Returns "" when no tag is present.
+static string GetJoinRefHint(const substrait::RelCommon &common) {
+	if (common.has_advanced_extension() && common.advanced_extension().has_enhancement()) {
+		substrait::Expression_Nested_Struct hint;
+		if (common.advanced_extension().enhancement().UnpackTo(&hint) && hint.fields_size() >= 1 &&
+		    hint.fields(0).has_literal()) {
+			return hint.fields(0).literal().string();
+		}
+	}
+	return "";
+}
+
 shared_ptr<Relation> SubstraitToDuckDB::TransformJoinOp(const substrait::Rel &sop) {
 	auto &sjoin = sop.join();
 
@@ -661,16 +675,23 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformJoinOp(const substrait::Rel &so
 		                              substrait::JoinRel::GetDescriptor()->FindFieldByNumber(sjoin.type())->name());
 	}
 	unique_ptr<ParsedExpression> join_condition = TransformExpr(sjoin.expression());
+	auto join_ref_type = GetJoinRefHint(sjoin.common()) == "asof" ? JoinRefType::ASOF : JoinRefType::REGULAR;
 	return make_shared_ptr<JoinRelation>(TransformOp(sjoin.left())->Alias("left"),
 	                                     TransformOp(sjoin.right())->Alias("right"), std::move(join_condition),
-	                                     djointype);
+	                                     djointype, join_ref_type);
 }
 
 shared_ptr<Relation> SubstraitToDuckDB::TransformCrossProductOp(const substrait::Rel &sop) {
 	auto &sub_cross = sop.cross();
+	auto left = TransformOp(sub_cross.left())->Alias("left");
+	auto right = TransformOp(sub_cross.right())->Alias("right");
 
-	return make_shared_ptr<CrossProductRelation>(TransformOp(sub_cross.left())->Alias("left"),
-	                                             TransformOp(sub_cross.right())->Alias("right"));
+	if (GetJoinRefHint(sub_cross.common()) == "positional") {
+		// A positional join was emitted as a tagged cross product: rebuild it as a conditionless
+		// JoinRefType::POSITIONAL join, which pairs rows by ordinal position.
+		return make_shared_ptr<JoinRelation>(left, right, nullptr, JoinType::INNER, JoinRefType::POSITIONAL);
+	}
+	return make_shared_ptr<CrossProductRelation>(left, right);
 }
 
 shared_ptr<Relation> SubstraitToDuckDB::TransformFetchOp(const substrait::Rel &sop,

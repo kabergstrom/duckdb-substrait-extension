@@ -66,6 +66,10 @@ private:
 	substrait::Rel *TransformOrderBy(LogicalOperator &dop);
 	substrait::Rel *TransformComparisonJoin(LogicalOperator &dop);
 	substrait::Rel *TransformAnyJoin(LogicalOperator &dop);
+	substrait::Rel *TransformPositionalJoin(LogicalOperator &dop);
+	//! Tags a join/cross rel's common.advanced_extension with the DuckDB JoinRefType (asof,
+	//! positional) so the consumer can rebuild a ref type that substrait has no native type for.
+	void TagJoinRefType(substrait::RelCommon *common, const string &tag);
 	//! Maps a DuckDB JoinType onto the substrait JoinRel join type enum.
 	void SetJoinType(JoinType join_type, substrait::JoinRel *sjoin);
 	//! True for join types whose output is the left columns only (semi/anti).

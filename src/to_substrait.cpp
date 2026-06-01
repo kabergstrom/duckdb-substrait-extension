@@ -1501,7 +1501,14 @@ substrait::Rel *DuckDBToSubstrait::TransformComparisonJoin(LogicalOperator &dop)
 	auto res = new substrait::Rel();
 	auto sjoin = res->mutable_join();
 	auto &djoin = dop.Cast<LogicalComparisonJoin>();
-	
+
+	// An ASOF join is structurally a comparison join (equality partition keys + an inequality
+	// "as of" key) that substrait has no native type for, so emit the normal JoinRel and tag it
+	// so the consumer rebuilds it with JoinRefType::ASOF.
+	if (dop.type == LogicalOperatorType::LOGICAL_ASOF_JOIN) {
+		TagJoinRefType(sjoin->mutable_common(), "asof");
+	}
+
 	// RIGHT_SEMI is equivalent to LEFT_SEMI with swapped children
 	bool is_right_semi = djoin.join_type == JoinType::RIGHT_SEMI;
 	idx_t left_child_idx = is_right_semi ? 1 : 0;
@@ -1628,6 +1635,15 @@ bool DuckDBToSubstrait::IsLeftOnlyJoin(JoinType join_type) {
 	return join_type == JoinType::SEMI || join_type == JoinType::RIGHT_SEMI || join_type == JoinType::ANTI;
 }
 
+void DuckDBToSubstrait::TagJoinRefType(substrait::RelCommon *common, const string &tag) {
+	// substrait has no native ASOF/POSITIONAL join, but DuckDB's relation API does (JoinRefType).
+	// Carry the ref type as an enhancement (a semantic extension the consumer MUST honour) in a
+	// single-string nested struct, matching the Any-detail convention used for table functions.
+	substrait::Expression_Nested_Struct hint;
+	hint.add_fields()->mutable_literal()->set_string(tag);
+	common->mutable_advanced_extension()->mutable_enhancement()->PackFrom(hint);
+}
+
 void DuckDBToSubstrait::SetJoinType(JoinType join_type, substrait::JoinRel *sjoin) {
 	switch (join_type) {
 	case JoinType::INNER:
@@ -1711,6 +1727,18 @@ substrait::Rel *DuckDBToSubstrait::TransformAnyJoin(LogicalOperator &dop) {
 	projection->set_allocated_common(CreateOutputMapping(output_mapping));
 	projection->set_allocated_input(res);
 	return proj_rel;
+}
+
+substrait::Rel *DuckDBToSubstrait::TransformPositionalJoin(LogicalOperator &dop) {
+	// A positional join pairs rows by ordinal position with no condition. substrait has no
+	// positional join, so emit a cross product tagged with the ref type; the consumer rebuilds a
+	// JoinRefType::POSITIONAL join.
+	auto rel = new substrait::Rel();
+	auto sub_cross_prod = rel->mutable_cross();
+	sub_cross_prod->set_allocated_left(TransformOp(*dop.children[0]));
+	sub_cross_prod->set_allocated_right(TransformOp(*dop.children[1]));
+	TagJoinRefType(sub_cross_prod->mutable_common(), "positional");
+	return rel;
 }
 
 substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop) {
@@ -2904,6 +2932,10 @@ substrait::Rel *DuckDBToSubstrait::TransformOp(LogicalOperator &dop) {
 		return TransformComparisonJoin(dop);
 	case LogicalOperatorType::LOGICAL_ANY_JOIN:
 		return TransformAnyJoin(dop);
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+		return TransformComparisonJoin(dop);
+	case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:
+		return TransformPositionalJoin(dop);
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 		return TransformAggregateGroup(dop);
 	case LogicalOperatorType::LOGICAL_WINDOW:
