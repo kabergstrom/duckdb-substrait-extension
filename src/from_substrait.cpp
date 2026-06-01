@@ -1136,9 +1136,24 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformWindowOp(const substrait::Rel &
 		// Create window expression
 		auto window_expr = make_uniq<WindowExpression>(expr_type, "", "", remapped_name);
 		
-		// Add function arguments
-		for (auto &arg : window_func.arguments()) {
-			window_expr->children.push_back(TransformExpr(arg.value()));
+		// Add function arguments. LEAD/LAG carry their offset and default as the 2nd and
+		// 3rd arguments, but DuckDB's WindowExpression keeps those in dedicated
+		// offset_expr/default_expr fields rather than children.
+		auto &win_args = window_func.arguments();
+		if (expr_type == ExpressionType::WINDOW_LEAD || expr_type == ExpressionType::WINDOW_LAG) {
+			if (win_args.size() >= 1) {
+				window_expr->children.push_back(TransformExpr(win_args.Get(0).value()));
+			}
+			if (win_args.size() >= 2) {
+				window_expr->offset_expr = TransformExpr(win_args.Get(1).value());
+			}
+			if (win_args.size() >= 3) {
+				window_expr->default_expr = TransformExpr(win_args.Get(2).value());
+			}
+		} else {
+			for (auto &arg : win_args) {
+				window_expr->children.push_back(TransformExpr(arg.value()));
+			}
 		}
 		
 		// Add partition expressions
