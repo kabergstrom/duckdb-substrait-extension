@@ -10,6 +10,7 @@
 
 #include "custom_extensions/custom_extensions.hpp"
 #include "duckdb/common/helper.hpp"
+#include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression.hpp"
@@ -64,6 +65,11 @@ private:
 	substrait::Rel *TransformLimit(LogicalOperator &dop);
 	substrait::Rel *TransformOrderBy(LogicalOperator &dop);
 	substrait::Rel *TransformComparisonJoin(LogicalOperator &dop);
+	substrait::Rel *TransformAnyJoin(LogicalOperator &dop);
+	//! Maps a DuckDB JoinType onto the substrait JoinRel join type enum.
+	void SetJoinType(JoinType join_type, substrait::JoinRel *sjoin);
+	//! True for join types whose output is the left columns only (semi/anti).
+	static bool IsLeftOnlyJoin(JoinType join_type);
 	substrait::Rel *TransformAggregateGroup(LogicalOperator &dop);
 	substrait::Rel *TransformWindow(LogicalOperator &dop);
 	substrait::Rel *TransformExpressionGet(LogicalOperator &dop);

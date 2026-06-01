@@ -10,6 +10,7 @@
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/planner/operator/logical_unnest.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -1581,35 +1582,7 @@ substrait::Rel *DuckDBToSubstrait::TransformComparisonJoin(LogicalOperator &dop)
 		    djoin.conditions, [&](const JoinCondition &in) { return TransformJoinCond(in, left_col_count); }));
 	}
 
-	switch (djoin.join_type) {
-	case JoinType::INNER:
-		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_INNER);
-		break;
-	case JoinType::LEFT:
-		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT);
-		break;
-	case JoinType::RIGHT:
-		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_RIGHT);
-		break;
-	case JoinType::SINGLE:
-		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_SINGLE);
-		break;
-	case JoinType::SEMI:
-		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_SEMI);
-		break;
-	case JoinType::RIGHT_SEMI:
-		// Convert RIGHT_SEMI to LEFT_SEMI since we swapped the children
-		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_SEMI);
-		break;
-	case JoinType::MARK:
-		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_MARK);
-		break;
-	case JoinType::OUTER:
-		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_OUTER);
-		break;
-	default:
-		throw NotImplementedException("Unsupported join type " + JoinTypeToString(djoin.join_type));
-	}
+	SetJoinType(djoin.join_type, sjoin);
 	// somewhat odd semantics on our side
 	if (djoin.left_projection_map.empty()) {
 		for (uint64_t i = 0; i < dop.children[0]->types.size(); i++) {
@@ -1632,7 +1605,8 @@ substrait::Rel *DuckDBToSubstrait::TransformComparisonJoin(LogicalOperator &dop)
 	for (auto idx : projection_map) {
 		CreateFieldRef(projection->add_expressions(), idx);
 	}
-	if (djoin.join_type != JoinType::SEMI && djoin.join_type != JoinType::RIGHT_SEMI) {
+	// Semi/anti joins output the left columns only; everything else also carries the right side.
+	if (!IsLeftOnlyJoin(djoin.join_type)) {
 		child_column_count += GetColumnCount(*dop.children[right_child_idx]);
 		for (auto right_idx : djoin.right_projection_map) {
 			CreateFieldRef(projection->add_expressions(), right_idx + left_col_count);
@@ -1645,6 +1619,96 @@ substrait::Rel *DuckDBToSubstrait::TransformComparisonJoin(LogicalOperator &dop)
 	}
 	auto rel_common = CreateOutputMapping(output_mapping);
 	projection->set_allocated_common(rel_common);
+	projection->set_allocated_input(res);
+	return proj_rel;
+}
+
+bool DuckDBToSubstrait::IsLeftOnlyJoin(JoinType join_type) {
+	// RIGHT_SEMI reaches here only after its children were swapped, so it too is left-only.
+	return join_type == JoinType::SEMI || join_type == JoinType::RIGHT_SEMI || join_type == JoinType::ANTI;
+}
+
+void DuckDBToSubstrait::SetJoinType(JoinType join_type, substrait::JoinRel *sjoin) {
+	switch (join_type) {
+	case JoinType::INNER:
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_INNER);
+		break;
+	case JoinType::LEFT:
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT);
+		break;
+	case JoinType::RIGHT:
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_RIGHT);
+		break;
+	case JoinType::SINGLE:
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_SINGLE);
+		break;
+	case JoinType::SEMI:
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_SEMI);
+		break;
+	case JoinType::RIGHT_SEMI:
+		// Convert RIGHT_SEMI to LEFT_SEMI since we swapped the children
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_SEMI);
+		break;
+	case JoinType::ANTI:
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_ANTI);
+		break;
+	case JoinType::MARK:
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_MARK);
+		break;
+	case JoinType::OUTER:
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_OUTER);
+		break;
+	default:
+		throw NotImplementedException("Unsupported join type " + JoinTypeToString(join_type));
+	}
+}
+
+substrait::Rel *DuckDBToSubstrait::TransformAnyJoin(LogicalOperator &dop) {
+	auto res = new substrait::Rel();
+	auto sjoin = res->mutable_join();
+	auto &djoin = dop.Cast<LogicalAnyJoin>();
+
+	sjoin->set_allocated_left(TransformOp(*dop.children[0]));
+	sjoin->set_allocated_right(TransformOp(*dop.children[1]));
+
+	auto left_col_count = dop.children[0]->types.size();
+
+	// An ANY join carries a single arbitrary boolean condition (e.g. (a<b) OR (c>d)), already
+	// resolved against the combined [left | right] column space, so it round-trips directly as
+	// the substrait JoinRel expression - no per-side offsetting needed.
+	TransformExpr(*djoin.condition, *sjoin->mutable_expression());
+
+	SetJoinType(djoin.join_type, sjoin);
+
+	// Same redundant passthrough projection as TransformComparisonJoin (the consumer's relation
+	// API needs it to settle the join's output columns).
+	if (djoin.left_projection_map.empty()) {
+		for (uint64_t i = 0; i < dop.children[0]->types.size(); i++) {
+			djoin.left_projection_map.push_back(i);
+		}
+	}
+	if (djoin.right_projection_map.empty()) {
+		for (uint64_t i = 0; i < dop.children[1]->types.size(); i++) {
+			djoin.right_projection_map.push_back(i);
+		}
+	}
+	auto proj_rel = new substrait::Rel();
+	auto projection = proj_rel->mutable_project();
+	auto child_column_count = GetColumnCount(*dop.children[0]);
+	for (auto idx : djoin.left_projection_map) {
+		CreateFieldRef(projection->add_expressions(), idx);
+	}
+	if (!IsLeftOnlyJoin(djoin.join_type)) {
+		child_column_count += GetColumnCount(*dop.children[1]);
+		for (auto right_idx : djoin.right_projection_map) {
+			CreateFieldRef(projection->add_expressions(), right_idx + left_col_count);
+		}
+	}
+	vector<int32_t> output_mapping;
+	for (idx_t i = 0; i < projection->expressions_size(); i++) {
+		output_mapping.push_back(child_column_count + i);
+	}
+	projection->set_allocated_common(CreateOutputMapping(output_mapping));
 	projection->set_allocated_input(res);
 	return proj_rel;
 }
@@ -2838,6 +2902,8 @@ substrait::Rel *DuckDBToSubstrait::TransformOp(LogicalOperator &dop) {
 		return TransformUnnest(dop);
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		return TransformComparisonJoin(dop);
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+		return TransformAnyJoin(dop);
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 		return TransformAggregateGroup(dop);
 	case LogicalOperatorType::LOGICAL_WINDOW:
