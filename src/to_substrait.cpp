@@ -950,6 +950,23 @@ substrait::Expression *DuckDBToSubstrait::TransformFilter(uint64_t col_idx, cons
 
 substrait::Expression *DuckDBToSubstrait::TransformJoinCond(const JoinCondition &dcond, uint64_t left_ncol) {
 	auto expr = new substrait::Expression();
+	if (dcond.comparison == ExpressionType::COMPARE_DISTINCT_FROM) {
+		// Substrait has no IS DISTINCT FROM; emit not(is_not_distinct_from(left, right)).
+		auto not_fun = expr->mutable_scalar_function();
+		auto inner_fun = not_fun->add_arguments()->mutable_value()->mutable_scalar_function();
+		vector<::substrait::Type> cmp_arg_types;
+		TransformExpr(*dcond.left, *inner_fun->add_arguments()->mutable_value());
+		cmp_arg_types.emplace_back(DuckToSubstraitType(dcond.left->return_type));
+		TransformExpr(*dcond.right, *inner_fun->add_arguments()->mutable_value(), left_ncol);
+		cmp_arg_types.emplace_back(DuckToSubstraitType(dcond.right->return_type));
+		*inner_fun->mutable_output_type() = DuckToSubstraitType(LogicalType::BOOLEAN);
+		inner_fun->set_function_reference(RegisterFunction("is_not_distinct_from", cmp_arg_types));
+		vector<::substrait::Type> not_arg_types;
+		not_arg_types.emplace_back(DuckToSubstraitType(LogicalType::BOOLEAN));
+		not_fun->set_function_reference(RegisterFunction("not", not_arg_types));
+		*not_fun->mutable_output_type() = DuckToSubstraitType(LogicalType::BOOLEAN);
+		return expr;
+	}
 	string join_comparision;
 	switch (dcond.comparison) {
 	case ExpressionType::COMPARE_EQUAL:
