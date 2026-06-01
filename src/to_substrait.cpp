@@ -296,6 +296,22 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 	case LogicalTypeId::ENUM:
 		TransformEnum(dval, sexpr);
 		break;
+	case LogicalTypeId::LIST: {
+		// Emit a constant list as a nested list expression (list_value); the consumer
+		// already reconstructs these. Recurse so element types reuse the same path.
+		auto list_expr = sexpr.mutable_nested()->mutable_list();
+		for (auto &child : ListValue::GetChildren(dval)) {
+			TransformConstant(child, *list_expr->add_values());
+		}
+		break;
+	}
+	case LogicalTypeId::ARRAY: {
+		auto list_expr = sexpr.mutable_nested()->mutable_list();
+		for (auto &child : ArrayValue::GetChildren(dval)) {
+			TransformConstant(child, *list_expr->add_values());
+		}
+		break;
+	}
 	default:
 		throw NotImplementedException("Consuming a value of type %s is not supported yet", duckdb_type.ToString());
 	}
