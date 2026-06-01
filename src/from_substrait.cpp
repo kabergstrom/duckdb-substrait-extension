@@ -1411,9 +1411,23 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformRootOp(const substrait::RelRoot
 			expressions.push_back(make_uniq<PositionalReferenceExpression>(id++));
 		}
 	} else {
-		for (auto &column_name : column_names) {
-			aliases.push_back(column_name);
-			expressions.push_back(make_uniq<PositionalReferenceExpression>(id++));
+		// The root names are emitted depth-first, so a struct output column contributes its
+		// own name plus its (possibly nested) field names. Walk the child's actual columns
+		// and skip the struct field names, otherwise each field name is mistaken for an
+		// output column and positional references run past the real column count.
+		auto &child_columns = child->Columns();
+		if (!child_columns.empty() && child_columns.size() <= column_names.size()) {
+			int32_t i = 0;
+			for (auto &column : child_columns) {
+				aliases.push_back(column_names[i++]);
+				i += SkipColumnNames(column.GetType());
+				expressions.push_back(make_uniq<PositionalReferenceExpression>(id++));
+			}
+		} else {
+			for (auto &column_name : column_names) {
+				aliases.push_back(column_name);
+				expressions.push_back(make_uniq<PositionalReferenceExpression>(id++));
+			}
 		}
 	}
 

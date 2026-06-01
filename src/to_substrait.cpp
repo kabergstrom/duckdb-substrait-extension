@@ -428,7 +428,10 @@ void DuckDBToSubstrait::TransformFunctionExpression(Expression &dexpr, substrait
 
 	auto function_name = dfun.function.name;
 
-	if (function_name == "row") {
+	if (function_name == "row" || function_name == "struct_pack") {
+		// Emit as a nested struct; the field names are carried via the depth-first output
+		// names and recovered by the consumer (struct_pack with named fields), so an
+		// implicit/explicit named struct keeps its field names on round-trip.
 		auto nested_expression = sexpr.mutable_nested();
 		auto struct_expression = nested_expression->mutable_struct_();
 		for (auto &child : dfun.children) {
