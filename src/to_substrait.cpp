@@ -2133,7 +2133,11 @@ substrait::Rel *DuckDBToSubstrait::TransformUnion(LogicalOperator &dop) {
 	auto &dunion = dop.Cast<LogicalSetOperation>();
 	D_ASSERT(dunion.type == LogicalOperatorType::LOGICAL_UNION);
 
-	set_op->set_op(substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_ALL);
+	// Preserve UNION vs UNION ALL: emitting UNION ALL for a distinct UNION would drop
+	// the dedup, and emitting UNION (distinct) for a UNION ALL adds a needless blocking
+	// dedup on consume.
+	set_op->set_op(dunion.setop_all ? substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_ALL
+	                                 : substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_DISTINCT);
 	auto inputs = set_op->mutable_inputs();
 
 	inputs->AddAllocated(TransformOp(*dop.children[0]));

@@ -1154,7 +1154,8 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformWindowOp(const substrait::Rel &
 
 static SetOperationType TransformSetOperationType(substrait::SetRel_SetOp setop) {
 	switch (setop) {
-	case substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_ALL: {
+	case substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_ALL:
+	case substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_DISTINCT: {
 		return SetOperationType::UNION;
 	}
 	case substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_MINUS_PRIMARY: {
@@ -1176,6 +1177,10 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformSetOp(const substrait::Rel &sop
 	auto &set = sop.set();
 	auto set_op_type = set.op();
 	auto type = TransformSetOperationType(set_op_type);
+	// DuckDB represents UNION ALL as SetOperationType::UNION with setop_all=true.
+	// Without this flag the relation defaults to UNION DISTINCT, which inserts a
+	// blocking dedup (HASH_GROUP_BY) and prevents a downstream LIMIT from streaming.
+	bool setop_all = set_op_type == substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_ALL;
 
 	auto &inputs = set.inputs();
 	auto input_count = set.inputs_size();
@@ -1185,7 +1190,7 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformSetOp(const substrait::Rel &sop
 	auto lhs = TransformOp(inputs[0]);
 	auto rhs = TransformOp(inputs[1], names);
 
-	return make_shared_ptr<SetOpRelation>(std::move(lhs), std::move(rhs), type);
+	return make_shared_ptr<SetOpRelation>(std::move(lhs), std::move(rhs), type, setop_all);
 }
 
 shared_ptr<Relation> SubstraitToDuckDB::TransformWriteOp(const substrait::Rel &sop) {
