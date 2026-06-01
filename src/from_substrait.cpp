@@ -348,6 +348,27 @@ unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformScalarFunctionExpr(cons
 		slice_children.push_back(make_uniq<ConstantExpression>(Value::BIGINT(-1)));
 		return make_uniq<OperatorExpression>(ExpressionType::ARRAY_SLICE, std::move(slice_children));
 	}
+	if ((function_name == "array_slice" || function_name == "list_slice") &&
+	    (children.size() == 3 || children.size() == 4)) {
+		// A slice with an omitted bound (l[2:], l[:3], l[::2]) lowers to array_slice with an
+		// empty-list sentinel for that bound. The array_slice *function* rejects non-BIGINT
+		// bounds, so reconstruct the ARRAY_SLICE operator instead (its binding path is the only
+		// one that interprets the empty-list "from start"/"to end" sentinel). Map each
+		// empty-list argument back to the sentinel constant the parser uses for an omitted
+		// bound; explicit BIGINT bounds pass through unchanged, so a fully-specified slice
+		// rebuilds identically to what the parser produces.
+		for (idx_t i = 1; i < children.size() && i <= 2; i++) {
+			auto &child = *children[i];
+			if (child.GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &fexpr = child.Cast<FunctionExpression>();
+				if ((fexpr.function_name == "list_value" || fexpr.function_name == "list_pack") &&
+				    fexpr.children.empty()) {
+					children[i] = make_uniq<ConstantExpression>(Value::LIST(LogicalType::INTEGER, vector<Value>()));
+				}
+			}
+		}
+		return make_uniq<OperatorExpression>(ExpressionType::ARRAY_SLICE, std::move(children));
+	}
 	return make_uniq<FunctionExpression>(RemapFunctionName(function_name), std::move(children));
 }
 
