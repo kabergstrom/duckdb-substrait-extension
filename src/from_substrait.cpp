@@ -783,8 +783,13 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformAggregateOp(const substrait::Re
 			if (function_name == "count" && children.empty()) {
 				function_name = "count_star";
 			}
+			// Restore an aggregate FILTER (WHERE ...) clause carried on the measure.
+			unique_ptr<ParsedExpression> filter_expr;
+			if (smeas.has_filter()) {
+				filter_expr = TransformExpr(smeas.filter());
+			}
 			expressions.push_back(make_uniq<FunctionExpression>(RemapFunctionName(function_name), std::move(children),
-			                                                    nullptr, nullptr, is_distinct));
+			                                                    std::move(filter_expr), nullptr, is_distinct));
 		}
 	}
 

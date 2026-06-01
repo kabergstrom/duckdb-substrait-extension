@@ -1385,7 +1385,8 @@ substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop)
 		}
 	}
 	for (auto &dmeas : daggr.expressions) {
-		auto smeas = saggr->add_measures()->mutable_measure();
+		auto smeasure = saggr->add_measures();
+		auto smeas = smeasure->mutable_measure();
 		if (dmeas->type != ExpressionType::BOUND_AGGREGATE) {
 			// TODO push projection or push substrait, too
 			throw NotImplementedException("No non-aggregate expressions in measures yet");
@@ -1402,6 +1403,11 @@ substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop)
 		smeas->set_function_reference(RegisterFunction(RemapFunctionName(daexpr.function.name), args_types));
 		if (daexpr.aggr_type == AggregateType::DISTINCT) {
 			smeas->set_invocation(substrait::AggregateFunction_AggregationInvocation_AGGREGATION_INVOCATION_DISTINCT);
+		}
+		// Preserve an aggregate FILTER (WHERE ...) clause; the Measure carries its own
+		// filter expression, distinct from the aggregate function itself.
+		if (daexpr.filter) {
+			TransformExpr(*daexpr.filter, *smeasure->mutable_filter());
 		}
 	}
 	
