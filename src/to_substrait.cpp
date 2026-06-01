@@ -2298,7 +2298,55 @@ substrait::Rel *DuckDBToSubstrait::TransformDistinct(LogicalOperator &dop) {
 		// emit a plan that dedups on the wrong key.
 		auto &ddistinct = dop.Cast<LogicalDistinct>();
 		if (ddistinct.distinct_type == DistinctType::DISTINCT_ON) {
-			throw NotImplementedException("DISTINCT ON is not yet supported by to_substrait");
+			// DISTINCT ON (targets) [ORDER BY ob] keeps one row per target group, chosen
+			// by the ORDER BY. Substrait has no such operator, so rewrite it as:
+			//   project(measures) over aggregate(group by targets,
+			//                                     first(col_i ORDER BY ob) for each column)
+			// first(col ORDER BY ob) per group yields the chosen row's value for col, and
+			// the project drops the leading grouping-key columns to restore the original
+			// output schema.
+			auto &child = *child_op;
+			idx_t n_cols = child.types.size();
+			idx_t n_targets = ddistinct.distinct_targets.size();
+
+			auto agg_rel = new substrait::Rel();
+			auto saggr = agg_rel->mutable_aggregate();
+			saggr->set_allocated_input(TransformOp(child));
+
+			for (auto &target : ddistinct.distinct_targets) {
+				TransformExpr(*target, *saggr->add_grouping_expressions());
+			}
+			auto sgrp = saggr->add_groupings();
+			for (idx_t i = 0; i < n_targets; i++) {
+				sgrp->add_expression_references(static_cast<uint32_t>(i));
+			}
+
+			for (idx_t i = 0; i < n_cols; i++) {
+				auto smeas = saggr->add_measures()->mutable_measure();
+				*smeas->mutable_output_type() = DuckToSubstraitType(child.types[i]);
+				vector<::substrait::Type> arg_types;
+				arg_types.emplace_back(DuckToSubstraitType(child.types[i]));
+				CreateFieldRef(smeas->add_arguments()->mutable_value(), i);
+				smeas->set_function_reference(RegisterFunction("first", arg_types));
+				if (ddistinct.order_by) {
+					for (auto &ob : ddistinct.order_by->orders) {
+						TransformOrder(ob, *smeas->add_sorts());
+					}
+				}
+			}
+
+			// Project only the measure columns (skip the n_targets grouping-key columns).
+			auto proj_rel = new substrait::Rel();
+			auto sproj = proj_rel->mutable_project();
+			sproj->set_allocated_input(agg_rel);
+			idx_t agg_col_count = n_targets + n_cols;
+			vector<int32_t> output_mapping;
+			for (idx_t i = 0; i < n_cols; i++) {
+				CreateFieldRef(sproj->add_expressions(), n_targets + i);
+				output_mapping.push_back(static_cast<int32_t>(agg_col_count + i));
+			}
+			sproj->set_allocated_common(CreateOutputMapping(output_mapping));
+			return proj_rel;
 		}
 		// Standalone DISTINCT operation - use AggregateRel with grouping but no measures
 		// This handles cases like: SELECT DISTINCT col1, col2 FROM table
