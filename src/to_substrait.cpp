@@ -251,7 +251,9 @@ void DuckDBToSubstrait::TransformEnum(const Value &dval, substrait::Expression &
 
 void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expression &sexpr) {
 	if (dval.IsNull()) {
-		sexpr.mutable_literal()->mutable_null();
+		// Preserve the NULL's type so a typed NULL (e.g. NULL::BIGINT used as a function
+		// argument) does not round-trip to an untyped SQL NULL and break binding.
+		*sexpr.mutable_literal()->mutable_null() = DuckToSubstraitType(dval.type());
 		return;
 	}
 	auto &duckdb_type = dval.type();
@@ -458,6 +460,21 @@ void DuckDBToSubstrait::TransformFunctionExpression(Expression &dexpr, substrait
 		auto value = child_value->mutable_value();
 		TransformExpr(*dfun.children[0], *key);
 		TransformExpr(*dfun.children[1], *value);
+		return;
+	}
+	if ((function_name == "array_slice" || function_name == "list_slice") && dfun.children.size() == 4 &&
+	    dfun.children[1]->return_type.id() == LogicalTypeId::LIST) {
+		// DuckDB lowers list_reverse(list) to an internal array_slice overload whose begin/end
+		// bounds are LIST-typed (empty-list) sentinels. That overload is not callable from SQL
+		// (the parser only accepts BIGINT slice bounds), so it cannot be reconstructed as-is.
+		// Emit the equivalent SQL-callable form array_slice(list, NULL::BIGINT, NULL::BIGINT,
+		// step): a NULL begin/end bound means "from start"/"to end", giving a full reverse.
+		auto sfun = sexpr.mutable_scalar_function();
+		auto list_arg = sfun->add_arguments();
+		TransformExpr(*dfun.children[0], *list_arg->mutable_value(), col_offset);
+		vector<::substrait::Type> args_types {DuckToSubstraitType(dfun.children[0]->return_type)};
+		sfun->set_function_reference(RegisterFunction("list_reverse", args_types));
+		*sfun->mutable_output_type() = DuckToSubstraitType(dfun.return_type);
 		return;
 	}
 	// Single-parameter list lambdas (list_transform/list_filter and aliases): the lambda is

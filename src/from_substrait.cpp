@@ -105,9 +105,10 @@ SubstraitToDuckDB::SubstraitToDuckDB(shared_ptr<ClientContext> &context_p, const
 	}
 }
 
-Value TransformLiteralToValue(const substrait::Expression_Literal &literal) {
+Value SubstraitToDuckDB::TransformLiteralToValue(const substrait::Expression_Literal &literal) {
 	if (literal.has_null()) {
-		return Value(LogicalType::SQLNULL);
+		// Reconstruct the typed NULL from the literal's type so a NULL keeps its type.
+		return Value(SubstraitToDuckType(literal.null()));
 	}
 	switch (literal.literal_type_case()) {
 	case substrait::Expression_Literal::LiteralTypeCase::kFp64:
@@ -324,6 +325,20 @@ unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformScalarFunctionExpr(cons
 		children.insert(children.begin(), std::move(constant_expression));
 	}
 
+	if ((function_name == "list_reverse" || function_name == "array_reverse") && children.size() == 1) {
+		// list_reverse/array_reverse are SQL macros (l[:-:-1]) that cannot bind a
+		// positional-reference argument through the Relation API (macros expand before
+		// positional refs are resolved). Reconstruct the underlying slice OPERATOR directly:
+		// array_slice(l, [], [], -1) with empty-list begin/end bounds meaning "from
+		// start"/"to end" and step -1. Only the ARRAY_SLICE operator binding path (not the
+		// array_slice function) interprets the empty-list bounds, so we build it explicitly.
+		vector<unique_ptr<ParsedExpression>> slice_children;
+		slice_children.push_back(std::move(children[0]));
+		slice_children.push_back(make_uniq<ConstantExpression>(Value::LIST(LogicalType::INTEGER, vector<Value>())));
+		slice_children.push_back(make_uniq<ConstantExpression>(Value::LIST(LogicalType::INTEGER, vector<Value>())));
+		slice_children.push_back(make_uniq<ConstantExpression>(Value::BIGINT(-1)));
+		return make_uniq<OperatorExpression>(ExpressionType::ARRAY_SLICE, std::move(slice_children));
+	}
 	return make_uniq<FunctionExpression>(RemapFunctionName(function_name), std::move(children));
 }
 

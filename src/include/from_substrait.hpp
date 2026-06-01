@@ -88,7 +88,7 @@ private:
 	//! Transform Substrait Expressions to DuckDB Expressions
 	unique_ptr<ParsedExpression> TransformExpr(const substrait::Expression &sexpr,
 	                                           RootNameIterator *iterator = nullptr);
-	static unique_ptr<ParsedExpression> TransformLiteralExpr(const substrait::Expression &sexpr);
+	unique_ptr<ParsedExpression> TransformLiteralExpr(const substrait::Expression &sexpr);
 	static unique_ptr<ParsedExpression> TransformSelectionExpr(const substrait::Expression &sexpr);
 	unique_ptr<ParsedExpression> TransformScalarFunctionExpr(const substrait::Expression &sexpr);
 	unique_ptr<ParsedExpression> TransformIfThenExpr(const substrait::Expression &sexpr);
@@ -101,6 +101,7 @@ private:
 	static string RemapFunctionName(const string &function_name);
 	static string RemoveExtension(const string &function_name);
 	LogicalType SubstraitToDuckType(const substrait::Type &s_type);
+	Value TransformLiteralToValue(const substrait::Expression_Literal &literal);
 	//! Looks up for aggregation function in functions_map
 	string FindFunction(uint64_t id);
 
