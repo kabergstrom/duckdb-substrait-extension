@@ -361,6 +361,21 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 		break;
 	}
 	case LogicalTypeId::STRUCT: {
+		if (!StructType::IsUnnamed(duckdb_type)) {
+			// A named struct value emitted as a bare nested struct would lose its field names
+			// (substrait nested structs are positional), so a nested struct_extract by name or
+			// a named-struct function (struct_concat, remap_struct, ...) would fail on the
+			// round-tripped value. Wrap it in a cast to the named struct type (which preserves
+			// names via the extension-type registry); the consumer positionally casts the
+			// unnamed struct value back to the named type.
+			auto scast = sexpr.mutable_cast();
+			auto struct_expr = scast->mutable_input()->mutable_nested()->mutable_struct_();
+			for (auto &child : StructValue::GetChildren(dval)) {
+				TransformConstant(child, *struct_expr->add_fields());
+			}
+			*scast->mutable_type() = DuckToSubstraitType(duckdb_type);
+			return;
+		}
 		auto struct_expr = sexpr.mutable_nested()->mutable_struct_();
 		for (auto &child : StructValue::GetChildren(dval)) {
 			TransformConstant(child, *struct_expr->add_fields());
@@ -431,14 +446,21 @@ void DuckDBToSubstrait::TransformFunctionExpression(Expression &dexpr, substrait
 	auto function_name = dfun.function.name;
 
 	if (function_name == "row" || function_name == "struct_pack") {
-		// Emit as a nested struct; the field names are carried via the depth-first output
-		// names and recovered by the consumer (struct_pack with named fields), so an
-		// implicit/explicit named struct keeps its field names on round-trip.
-		auto nested_expression = sexpr.mutable_nested();
-		auto struct_expression = nested_expression->mutable_struct_();
+		// Emit as a nested (positional) struct. For a named struct the field names would be
+		// lost, so wrap the nested struct in a cast to the named struct type (preserved via the
+		// extension-type registry); the consumer positionally casts the unnamed struct back to
+		// the named type. At the top level the field names are also carried via the depth-first
+		// output names, but the cast makes names survive when the struct is nested inside
+		// another expression (struct_concat, unnest, comparisons, ...).
+		bool named = !StructType::IsUnnamed(dfun.return_type);
+		auto nested_target = named ? sexpr.mutable_cast()->mutable_input() : &sexpr;
+		auto struct_expression = nested_target->mutable_nested()->mutable_struct_();
 		for (auto &child : dfun.children) {
 			auto child_expression = struct_expression->add_fields();
-			TransformExpr(*child, *child_expression);
+			TransformExpr(*child, *child_expression, col_offset);
+		}
+		if (named) {
+			*sexpr.mutable_cast()->mutable_type() = DuckToSubstraitType(dfun.return_type);
 		}
 		return;
 	}
@@ -460,6 +482,29 @@ void DuckDBToSubstrait::TransformFunctionExpression(Expression &dexpr, substrait
 		auto value = child_value->mutable_value();
 		TransformExpr(*dfun.children[0], *key);
 		TransformExpr(*dfun.children[1], *value);
+		return;
+	}
+	if (function_name == "struct_insert" || function_name == "struct_update") {
+		// These take named arguments (a := b): the new/updated field name lives in each value
+		// argument's alias, which substrait scalar-function arguments cannot carry. Emit, for
+		// every value argument after the struct, a preceding enum argument holding its field
+		// name; the consumer re-attaches the name as the argument's alias so the binder can
+		// rebuild the named call.
+		auto sfun = sexpr.mutable_scalar_function();
+		vector<substrait::Type> args_types;
+		auto struct_arg = sfun->add_arguments();
+		TransformExpr(*dfun.children[0], *struct_arg->mutable_value(), col_offset);
+		args_types.emplace_back(DuckToSubstraitType(dfun.children[0]->return_type));
+		for (idx_t i = 1; i < dfun.children.size(); i++) {
+			auto &child = dfun.children[i];
+			auto name_arg = sfun->add_arguments();
+			*name_arg->mutable_enum_() = child->GetAlias();
+			auto val_arg = sfun->add_arguments();
+			TransformExpr(*child, *val_arg->mutable_value(), col_offset);
+			args_types.emplace_back(DuckToSubstraitType(child->return_type));
+		}
+		sfun->set_function_reference(RegisterFunction(function_name, args_types));
+		*sfun->mutable_output_type() = DuckToSubstraitType(dfun.return_type);
 		return;
 	}
 	if ((function_name == "array_slice" || function_name == "list_slice") && dfun.children.size() == 4 &&
@@ -2015,7 +2060,7 @@ int32_t GetTimestampPrecision(LogicalTypeId type) {
 }
 
 substrait::Type DuckDBToSubstrait::DuckToSubstraitType(const LogicalType &type, BaseStatistics *column_statistics,
-                                                       bool not_null) {
+                                                       bool not_null, bool preserve_named_struct) {
 	substrait::Type s_type;
 	substrait::Type_Nullability type_nullability;
 	if (not_null) {
@@ -2162,13 +2207,27 @@ substrait::Type DuckDBToSubstrait::DuckToSubstraitType(const LogicalType &type, 
 		return s_type;
 	}
 	case LogicalTypeId::STRUCT: {
+		if (preserve_named_struct && !StructType::IsUnnamed(type)) {
+			// Substrait's Type.Struct is positional and carries no field names, so a named
+			// struct used as a cast target or expression output type would round-trip to an
+			// unnamed STRUCT(f0, f1, ...) and break name-based casts / struct_extract. Emit
+			// named structs as an extension (user-defined) type carrying the full DuckDB type
+			// string (with names), which the consumer reconstructs via the SQL type parser.
+			// Table read schemas pass preserve_named_struct=false: there the field names travel
+			// out-of-band in the NamedStruct's flattened names, so the positional form is kept.
+			auto user_defined = new substrait::Type_UserDefined;
+			user_defined->set_nullability(type_nullability);
+			user_defined->set_type_reference(RegisterType(type.ToString()));
+			s_type.set_allocated_user_defined(user_defined);
+			return s_type;
+		}
 		auto struct_type = new substrait::Type_Struct;
 		struct_type->set_nullability(type_nullability);
 		// ok lets get the children of our struct
 		auto children = StructType::GetChildTypes(type);
 		for (auto &child : children) {
 			auto new_type = struct_type->add_types();
-			*new_type = DuckToSubstraitType(child.second, column_statistics, not_null);
+			*new_type = DuckToSubstraitType(child.second, column_statistics, not_null, preserve_named_struct);
 		}
 		s_type.set_allocated_struct_(struct_type);
 		return s_type;
@@ -2277,7 +2336,9 @@ void DuckDBToSubstrait::TransformTableScanToSubstrait(LogicalGet &dget, substrai
 		}
 		bool not_null = not_null_constraint.find(i) != not_null_constraint.end();
 		auto new_type = type_info->add_types();
-		*new_type = DuckToSubstraitType(cur_type, column_statistics.get(), not_null);
+		// Keep the read schema's struct columns in substrait's positional NamedStruct form;
+		// their field names are carried out-of-band in base_schema->names (DepthFirstNames).
+		*new_type = DuckToSubstraitType(cur_type, column_statistics.get(), not_null, /*preserve_named_struct=*/false);
 	}
 	base_schema->set_allocated_struct_(type_info);
 	sget->set_allocated_base_schema(base_schema);
@@ -2307,7 +2368,7 @@ void DuckDBToSubstrait::TransformParquetScanToSubstrait(LogicalGet &dget, substr
 		}
 		auto column_statistics = dget.function.statistics(context, &bind_data, i);
 		auto new_type = type_info->add_types();
-		*new_type = DuckToSubstraitType(cur_type, column_statistics.get(), false);
+		*new_type = DuckToSubstraitType(cur_type, column_statistics.get(), false, /*preserve_named_struct=*/false);
 	}
 	base_schema->set_allocated_struct_(type_info);
 	sget->set_allocated_base_schema(base_schema);
@@ -2348,11 +2409,11 @@ substrait::Rel *DuckDBToSubstrait::TransformEmptyResult(LogicalOperator &dop) {
 			base_schema->add_names(name);
 		}
 		auto new_type = type_info->add_types();
-		*new_type = DuckToSubstraitType(cur_type, nullptr, false);
+		*new_type = DuckToSubstraitType(cur_type, nullptr, false, /*preserve_named_struct=*/false);
 	}
 	base_schema->set_allocated_struct_(type_info);
 	sget->set_allocated_base_schema(base_schema);
-	
+
 	return get_rel;
 }
 
@@ -2374,7 +2435,7 @@ substrait::Rel *DuckDBToSubstrait::TransformGet(LogicalOperator &dop) {
 			for (auto &name : depth_names) {
 				base_schema->add_names(name);
 			}
-			*type_info->add_types() = DuckToSubstraitType(dget.returned_types[i], nullptr, false);
+			*type_info->add_types() = DuckToSubstraitType(dget.returned_types[i], nullptr, false, false);
 		}
 		base_schema->set_allocated_struct_(type_info);
 		sget->set_allocated_base_schema(base_schema);

@@ -123,7 +123,7 @@ private:
 	void TransformInExpression(Expression &dexpr, substrait::Expression &sexpr);
 	//! Transforms a DuckDB Logical Type into a Substrait Type
 	substrait::Type DuckToSubstraitType(const LogicalType &type, BaseStatistics *column_statistics = nullptr,
-	                                           bool not_null = false);
+	                                           bool not_null = false, bool preserve_named_struct = true);
 
 	//! Methods to transform DuckDB Filters to Substrait Expression
 	substrait::Expression *TransformFilter(uint64_t col_idx, const LogicalType &column_type, const TableFilter &dfilter,

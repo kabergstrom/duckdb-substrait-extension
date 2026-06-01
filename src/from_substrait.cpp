@@ -325,6 +325,15 @@ unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformScalarFunctionExpr(cons
 		children.insert(children.begin(), std::move(constant_expression));
 	}
 
+	if (function_name == "struct_insert" || function_name == "struct_update") {
+		// The new/updated field names were carried as interleaved enum arguments (one per value
+		// argument after the struct). Re-attach them as the value arguments' aliases so the
+		// binder sees the original named-argument call (a := b).
+		for (idx_t k = 0; k < enum_expressions.size() && k + 1 < children.size(); k++) {
+			children[k + 1]->alias = enum_expressions[k];
+		}
+		return make_uniq<FunctionExpression>(function_name, std::move(children));
+	}
 	if ((function_name == "list_reverse" || function_name == "array_reverse") && children.size() == 1) {
 		// list_reverse/array_reverse are SQL macros (l[:-:-1]) that cannot bind a
 		// positional-reference argument through the Relation API (macros expand before
@@ -444,7 +453,16 @@ LogicalType SubstraitToDuckDB::SubstraitToDuckType(const substrait::Type &s_type
 			throw NotImplementedException("Unknown user-defined type reference %d",
 			                              s_type.user_defined().type_reference());
 		}
-		return DBConfig::ParseLogicalType(it->second);
+		// Reconstruct the DuckDB type from its registered string. DBConfig::ParseLogicalType is
+		// a limited parser (it does not handle parametric types like DECIMAL(p,s) nested inside
+		// a STRUCT), so use the full SQL parser via ParseColumnList, which round-trips any type
+		// produced by LogicalType::ToString().
+		try {
+			auto columns = Parser::ParseColumnList("c " + it->second);
+			return columns.GetColumn(LogicalIndex(0)).Type();
+		} catch (const std::exception &) {
+			return DBConfig::ParseLogicalType(it->second);
+		}
 	}
 	default:
 		throw NotImplementedException("Substrait type not yet supported: %s",
