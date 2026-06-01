@@ -17,12 +17,25 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_pragma_function_info.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
 #endif
 
 namespace duckdb {
+
+//! Copy the caller's catalog search path (USE / default catalog & schema) onto a fresh
+//! connection used to build/execute a round-tripped plan, so unqualified table names
+//! resolve the same way they did in the original query.
+static void InheritSearchPath(ClientContext &from, ClientContext &to) {
+	auto &from_path = ClientData::Get(from).catalog_search_path;
+	auto &to_path = ClientData::Get(to).catalog_search_path;
+	if (from_path) {
+		to_path->Set(from_path->GetSetPaths(), CatalogSetPathType::SET_DIRECTLY);
+	}
+}
 
 void do_nothing(ClientContext *) {
 }
@@ -162,8 +175,10 @@ static void VerifySubstraitRoundtrip(unique_ptr<LogicalOperator> &query_plan, Cl
                                      ToSubstraitFunctionData &data, const string &serialized, bool is_json) {
 	// We round-trip the generated json and verify if the result is the same
 	auto con = Connection(*context.db);
+	InheritSearchPath(context, *con.context);
 	auto actual_result = con.Query(data.query);
 	auto con_2 = Connection(*context.db);
+	InheritSearchPath(context, *con_2.context);
 	auto sub_relation = SubstraitPlanToDuckDBRel(con_2.context, serialized, is_json, true);
 	auto substrait_result = sub_relation->Execute();
 	substrait_result->names = actual_result->names;
@@ -275,6 +290,7 @@ static unique_ptr<TableRef> SubstraitBindReplace(ClientContext &context, TableFu
 	string serialized = input.inputs[0].GetValueUnsafe<string>();
 	// Create a new connection to avoid deadlock with the locked context.
 	auto con = Connection(*context.db);
+	InheritSearchPath(context, *con.context);
 	// Begin a transaction so that resolving table scans during relation construction
 	// can see tables in attached catalogs (e.g. DuckLake), not only the default one.
 	// Catalog lookups require an active transaction.
@@ -313,6 +329,7 @@ static unique_ptr<FunctionData> SubstraitBind(ClientContext &context, TableFunct
                                               vector<LogicalType> &return_types, vector<string> &names, bool is_json) {
 	auto result = make_uniq<FromSubstraitFunctionData>();
 	result->conn = make_uniq<Connection>(*context.db);
+	InheritSearchPath(context, *result->conn->context);
 	if (input.inputs[0].IsNull()) {
 		throw BinderException("from_substrait cannot be called with a NULL parameter");
 	}
