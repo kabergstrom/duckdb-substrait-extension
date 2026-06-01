@@ -6,6 +6,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/parser/expression/list.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/helper.hpp"
@@ -96,10 +97,11 @@ SubstraitToDuckDB::SubstraitToDuckDB(shared_ptr<ClientContext> &context_p, const
 	}
 
 	for (auto &sext : plan.extensions()) {
-		if (!sext.has_extension_function()) {
-			continue;
+		if (sext.has_extension_function()) {
+			functions_map[sext.extension_function().function_anchor()] = sext.extension_function().name();
+		} else if (sext.has_extension_type()) {
+			types_map[sext.extension_type().type_anchor()] = sext.extension_type().name();
 		}
-		functions_map[sext.extension_function().function_anchor()] = sext.extension_function().name();
 	}
 }
 
@@ -404,6 +406,16 @@ LogicalType SubstraitToDuckDB::SubstraitToDuckType(const substrait::Type &s_type
 		return {LogicalTypeId::UUID};
 	case substrait::Type::KindCase::kIntervalDay:
 		return {LogicalTypeId::INTERVAL};
+	case substrait::Type::KindCase::kUserDefined: {
+		// Extension type: look up the DuckDB type string registered by the producer and
+		// reconstruct the type from it.
+		auto it = types_map.find(s_type.user_defined().type_reference());
+		if (it == types_map.end()) {
+			throw NotImplementedException("Unknown user-defined type reference %d",
+			                              s_type.user_defined().type_reference());
+		}
+		return DBConfig::ParseLogicalType(it->second);
+	}
 	default:
 		throw NotImplementedException("Substrait type not yet supported: %s",
 		                              substrait::Type::GetDescriptor()->FindFieldByNumber(s_type.kind_case())->name());

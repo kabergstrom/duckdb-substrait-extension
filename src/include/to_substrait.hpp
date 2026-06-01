@@ -47,7 +47,7 @@ private:
 	static vector<string> DepthFirstNames(const LogicalType &type);
 	static void DepthFirstNamesRecurse(vector<string> &names, const LogicalType &type);
 	static substrait::Expression_Literal ToExpressionLiteral(const substrait::Expression &expr);
-	static void SetTableSchema(const TableCatalogEntry &table, substrait::NamedStruct *schema);
+	void SetTableSchema(const TableCatalogEntry &table, substrait::NamedStruct *schema);
 	static void SetNamedTable(const TableCatalogEntry &table, substrait::WriteRel *writeRel);
 
 	//! Transforms Relation Root
@@ -84,33 +84,33 @@ private:
 	static bool IsPassthroughProjection(LogicalProjection &dproj, idx_t child_column_count, bool &needs_output_mapping);
 	//! Methods to transform different LogicalGet Types (e.g., Table, Parquet)
 	//! To Substrait;
-	void TransformTableScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget, BindInfo &bind_info) const;
+	void TransformTableScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget, BindInfo &bind_info);
 	void TransformParquetScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget, BindInfo &bind_info,
-	                                     const FunctionData &bind_data) const;
+	                                     const FunctionData &bind_data);
 
 	//! Methods to transform DuckDBConstants to Substrait Expressions
-	static void TransformConstant(const Value &dval, substrait::Expression &sexpr);
-	static void TransformInteger(const Value &dval, substrait::Expression &sexpr);
-	static void TransformDouble(const Value &dval, substrait::Expression &sexpr);
-	static void TransformBigInt(const Value &dval, substrait::Expression &sexpr);
-	static void TransformDate(const Value &dval, substrait::Expression &sexpr);
-	static void TransformVarchar(const Value &dval, substrait::Expression &sexpr);
-	static void TransformBoolean(const Value &dval, substrait::Expression &sexpr);
-	static void TransformDecimal(const Value &dval, substrait::Expression &sexpr);
-	static void TransformHugeInt(const Value &dval, substrait::Expression &sexpr);
-	static void TransformSmallInt(const Value &dval, substrait::Expression &sexpr);
-	static void TransformFloat(const Value &dval, substrait::Expression &sexpr);
-	static void TransformTime(const Value &dval, substrait::Expression &sexpr);
-	static void TransformInterval(const Value &dval, substrait::Expression &sexpr);
-	static void TransformTimestamp(const Value &dval, substrait::Expression &sexpr);
-	static void TransformEnum(const Value &dval, substrait::Expression &sexpr);
+	void TransformConstant(const Value &dval, substrait::Expression &sexpr);
+	void TransformInteger(const Value &dval, substrait::Expression &sexpr);
+	void TransformDouble(const Value &dval, substrait::Expression &sexpr);
+	void TransformBigInt(const Value &dval, substrait::Expression &sexpr);
+	void TransformDate(const Value &dval, substrait::Expression &sexpr);
+	void TransformVarchar(const Value &dval, substrait::Expression &sexpr);
+	void TransformBoolean(const Value &dval, substrait::Expression &sexpr);
+	void TransformDecimal(const Value &dval, substrait::Expression &sexpr);
+	void TransformHugeInt(const Value &dval, substrait::Expression &sexpr);
+	void TransformSmallInt(const Value &dval, substrait::Expression &sexpr);
+	void TransformFloat(const Value &dval, substrait::Expression &sexpr);
+	void TransformTime(const Value &dval, substrait::Expression &sexpr);
+	void TransformInterval(const Value &dval, substrait::Expression &sexpr);
+	void TransformTimestamp(const Value &dval, substrait::Expression &sexpr);
+	void TransformEnum(const Value &dval, substrait::Expression &sexpr);
 
 	//! Methods to transform a DuckDB Expression to a Substrait Expression
 	void TransformExpr(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset = 0);
 	static void TransformBoundRefExpression(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset);
 	void TransformCastExpression(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset);
 	void TransformFunctionExpression(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset);
-	static void TransformConstantExpression(Expression &dexpr, substrait::Expression &sexpr);
+	void TransformConstantExpression(Expression &dexpr, substrait::Expression &sexpr);
 	void TransformComparisonExpression(Expression &dexpr, substrait::Expression &sexpr);
 	void TransformBetweenExpression(Expression &dexpr, substrait::Expression &sexpr);
 	void TransformConjunctionExpression(Expression &dexpr, substrait::Expression &sexpr, uint64_t col_offset);
@@ -121,7 +121,7 @@ private:
 	void TransformCaseExpression(Expression &dexpr, substrait::Expression &sexpr);
 	void TransformInExpression(Expression &dexpr, substrait::Expression &sexpr);
 	//! Transforms a DuckDB Logical Type into a Substrait Type
-	static substrait::Type DuckToSubstraitType(const LogicalType &type, BaseStatistics *column_statistics = nullptr,
+	substrait::Type DuckToSubstraitType(const LogicalType &type, BaseStatistics *column_statistics = nullptr,
 	                                           bool not_null = false);
 
 	//! Methods to transform DuckDB Filters to Substrait Expression
@@ -184,9 +184,15 @@ private:
 		return res;
 	}
 
+	//! Register a DuckDB type with no native substrait representation as an extension
+	//! (user-defined) type keyed by its string form; returns its type anchor.
+	uint32_t RegisterType(const string &type_name);
+
 	//! Variables used to register functions
 	unordered_map<string, uint64_t> functions_map;
 	unordered_map<string, uint64_t> extension_urn_map;
+	unordered_map<string, uint32_t> types_map;
+	uint32_t last_type_id = 1;
 
 	//! Remapped DuckDB functions names to Substrait compatible function names
 	static const unordered_map<std::string, std::string> function_names_remap;

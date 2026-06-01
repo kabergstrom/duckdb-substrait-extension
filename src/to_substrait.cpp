@@ -377,8 +377,15 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 		}
 		break;
 	}
-	default:
-		throw NotImplementedException("Consuming a value of type %s is not supported yet", duckdb_type.ToString());
+	default: {
+		// No dedicated substrait literal for this type: emit cast(<string> AS <type>),
+		// where the type round-trips as an extension (user-defined) type. The consumer
+		// casts the string back to the reconstructed DuckDB type.
+		auto scast = sexpr.mutable_cast();
+		scast->mutable_input()->mutable_literal()->set_string(dval.ToString());
+		*scast->mutable_type() = DuckToSubstraitType(duckdb_type);
+		break;
+	}
 	}
 }
 
@@ -750,6 +757,19 @@ void DuckDBToSubstrait::TransformExpr(Expression &dexpr, substrait::Expression &
 	default:
 		throw NotImplementedException(ExpressionTypeToString(dexpr.type));
 	}
+}
+
+uint32_t DuckDBToSubstrait::RegisterType(const string &type_name) {
+	auto it = types_map.find(type_name);
+	if (it != types_map.end()) {
+		return it->second;
+	}
+	auto type_id = last_type_id++;
+	auto ext_type = plan.add_extensions()->mutable_extension_type();
+	ext_type->set_type_anchor(type_id);
+	ext_type->set_name(type_name);
+	types_map[type_name] = type_id;
+	return type_id;
 }
 
 uint64_t DuckDBToSubstrait::RegisterFunction(const string &name, vector<::substrait::Type> &args_types) {
@@ -2077,9 +2097,16 @@ substrait::Type DuckDBToSubstrait::DuckToSubstraitType(const LogicalType &type, 
 		s_type.set_allocated_list(list_type);
 		return s_type;
 	}
-	default:
-		throw NotImplementedException("Logical Type " + type.ToString() +
-		                              " not implemented as Substrait Schema Result.");
+	default: {
+		// Types with no native substrait representation (BIT, UNION, UHUGEINT, BIGNUM,
+		// VARIANT, ...): emit an extension (user-defined) type carrying the DuckDB type
+		// string, which the consumer reconstructs via ParseLogicalType.
+		auto user_defined = new substrait::Type_UserDefined;
+		user_defined->set_nullability(type_nullability);
+		user_defined->set_type_reference(RegisterType(type.ToString()));
+		s_type.set_allocated_user_defined(user_defined);
+		return s_type;
+	}
 	}
 }
 
@@ -2095,7 +2122,7 @@ set<idx_t> GetNotNullConstraintCol(const TableCatalogEntry &tbl) {
 }
 
 void DuckDBToSubstrait::TransformTableScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget,
-                                                      BindInfo &bind_info) const {
+                                                      BindInfo &bind_info) {
 	// The concrete bind_data type depends on the scan function. The built-in DuckDB table
 	// scan uses TableScanBindData, but other scan providers (e.g. DuckLake) report
 	// ScanType::TABLE while using their own bind_data. Resolve the table through the
@@ -2137,7 +2164,7 @@ void DuckDBToSubstrait::TransformTableScanToSubstrait(LogicalGet &dget, substrai
 }
 
 void DuckDBToSubstrait::TransformParquetScanToSubstrait(LogicalGet &dget, substrait::ReadRel *sget, BindInfo &bind_info,
-                                                        const FunctionData &bind_data) const {
+                                                        const FunctionData &bind_data) {
 	auto files_path = bind_info.GetOptionList<string>("file_path");
 	for (auto &file_path : files_path) {
 		auto parquet_item = sget->mutable_local_files()->add_items();

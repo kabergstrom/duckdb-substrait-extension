@@ -100,7 +100,7 @@ private:
 	static void VerifyCorrectExtractSubfield(const string &subfield);
 	static string RemapFunctionName(const string &function_name);
 	static string RemoveExtension(const string &function_name);
-	static LogicalType SubstraitToDuckType(const substrait::Type &s_type);
+	LogicalType SubstraitToDuckType(const substrait::Type &s_type);
 	//! Looks up for aggregation function in functions_map
 	string FindFunction(uint64_t id);
 
@@ -114,6 +114,8 @@ private:
 	substrait::Plan plan;
 	//! Variable used to register functions
 	unordered_map<uint64_t, string> functions_map;
+	//! Extension (user-defined) type anchors -> DuckDB type string
+	unordered_map<uint32_t, string> types_map;
 	//! Remapped functions with differing names to the correct DuckDB functions
 	//! names
 	static const unordered_map<std::string, std::string> function_names_remap;
