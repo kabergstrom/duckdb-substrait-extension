@@ -312,6 +312,24 @@ void DuckDBToSubstrait::TransformConstant(const Value &dval, substrait::Expressi
 		}
 		break;
 	}
+	case LogicalTypeId::STRUCT: {
+		auto struct_expr = sexpr.mutable_nested()->mutable_struct_();
+		for (auto &child : StructValue::GetChildren(dval)) {
+			TransformConstant(child, *struct_expr->add_fields());
+		}
+		break;
+	}
+	case LogicalTypeId::MAP: {
+		// A MAP value is physically a list of {key, value} structs.
+		auto map_expr = sexpr.mutable_nested()->mutable_map();
+		for (auto &entry : ListValue::GetChildren(dval)) {
+			auto &kv = StructValue::GetChildren(entry);
+			auto pair = map_expr->add_key_values();
+			TransformConstant(kv[0], *pair->mutable_key());
+			TransformConstant(kv[1], *pair->mutable_value());
+		}
+		break;
+	}
 	default:
 		throw NotImplementedException("Consuming a value of type %s is not supported yet", duckdb_type.ToString());
 	}
