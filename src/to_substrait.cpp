@@ -2496,30 +2496,42 @@ substrait::RelRoot *DuckDBToSubstrait::TransformRootOp(LogicalOperator &dop) {
 			continue;
 		}
 		if (current_op->children.size() != 1) {
-			if (current_op->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
-				break;
-			}
-			throw InternalException("Root node has more than 1, or 0 children (%d) up to "
-			                        "reaching a projection node. Type %d",
-			                        current_op->children.size(), current_op->type);
+			// No single child to descend into: e.g. CREATE TABLE, or an EMPTY_RESULT
+			// produced for a constant-false WHERE/HAVING. There is then no projection to
+			// take output column names from, so stop and emit none below (the consumer
+			// derives names, and round-trip verification forces the name lists equal).
+			break;
 		}
 		current_op = current_op->children[0].get();
 	}
 	root_rel->set_allocated_input(TransformOp(dop));
-	auto &dproj = current_op->Cast<LogicalProjection>();
-	if (!weird_scenario) {
-		for (auto &expression : dproj.expressions) {
-			root_rel->add_names(expression->GetName());
-			auto depth_names = DepthFirstNames(expression->return_type);
-			for (auto &name : depth_names) {
-				root_rel->add_names(name);
+	if (current_op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &dproj = current_op->Cast<LogicalProjection>();
+		if (!weird_scenario) {
+			for (auto &expression : dproj.expressions) {
+				root_rel->add_names(expression->GetName());
+				auto depth_names = DepthFirstNames(expression->return_type);
+				for (auto &name : depth_names) {
+					root_rel->add_names(name);
+				}
+			}
+		} else {
+			for (auto &expression : dop.expressions) {
+				auto &b_expr = expression->Cast<BoundReferenceExpression>();
+				root_rel->add_names(dproj.expressions[b_expr.index]->GetName());
+				auto depth_names = DepthFirstNames(expression->return_type);
+				for (auto &name : depth_names) {
+					root_rel->add_names(name);
+				}
 			}
 		}
 	} else {
-		for (auto &expression : dop.expressions) {
-			auto &b_expr = expression->Cast<BoundReferenceExpression>();
-			root_rel->add_names(dproj.expressions[b_expr.index]->GetName());
-			auto depth_names = DepthFirstNames(expression->return_type);
+		// No projection was found (e.g. an EMPTY_RESULT produced for a constant-false
+		// WHERE/HAVING). Emit one generic name per output column so the root has the
+		// correct column count; verification forces the actual name strings equal.
+		for (idx_t i = 0; i < dop.types.size(); i++) {
+			root_rel->add_names("col" + std::to_string(i));
+			auto depth_names = DepthFirstNames(dop.types[i]);
 			for (auto &name : depth_names) {
 				root_rel->add_names(name);
 			}
