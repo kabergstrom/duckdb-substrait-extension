@@ -234,15 +234,26 @@ unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformScalarFunctionExpr(cons
 			enum_expressions.push_back(enum_str);
 		}
 	}
-	// Lambda markers emitted by the producer for simple single-parameter list lambdas.
+	// Lambda markers emitted by the producer for list lambdas. A parameter marker carries its
+	// parameter index; the lambda marker carries the body and the parameter count.
 	if (function_name == "__substrait_lambda_param__") {
-		return make_uniq<ColumnRefExpression>("x");
+		idx_t param_index = 0;
+		if (!children.empty() && children[0]->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			param_index = children[0]->Cast<ConstantExpression>().value.GetValue<int32_t>();
+		}
+		return make_uniq<ColumnRefExpression>("__lambda_p" + to_string(param_index));
 	}
 	if (function_name == "__substrait_lambda__") {
-		// The single child is the lambda body (with the parameter already mapped to 'x');
-		// wrap it in a parser LambdaExpression (x -> body) so DuckDB re-binds the lambda.
-		return make_uniq<LambdaExpression>(make_uniq_base<ParsedExpression, ColumnRefExpression>("x"),
-		                                   std::move(children[0]));
+		// children[0] = lambda body (parameters mapped to __lambda_pN); children[1] = param count.
+		idx_t num_params = 1;
+		if (children.size() >= 2 && children[1]->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			num_params = children[1]->Cast<ConstantExpression>().value.GetValue<int32_t>();
+		}
+		vector<string> params;
+		for (idx_t i = 0; i < num_params; i++) {
+			params.push_back("__lambda_p" + to_string(i));
+		}
+		return make_uniq<LambdaExpression>(std::move(params), std::move(children[0]));
 	}
 	if (function_name == "__substrait_unnest__") {
 		// Rebuild unnest(list) in the projection select list; DuckDB's binder turns it back

@@ -215,6 +215,9 @@ private:
 	//! True while transforming a (simple) lambda body, so the bound reference to the single
 	//! lambda parameter is emitted as a marker instead of a plain column reference.
 	bool in_lambda_body = false;
+	//! Number of parameters of the lambda whose body is currently being transformed (so a bound
+	//! reference can be tagged with its parameter index for multi-parameter lambdas).
+	idx_t lambda_param_count = 0;
 
 	//! Variables used to register functions
 	unordered_map<string, uint64_t> functions_map;
