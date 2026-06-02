@@ -1923,6 +1923,16 @@ substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop)
 					TransformConstant(qbind->quantiles[0].val, *s_arg->mutable_value());
 					args_types.emplace_back(DuckToSubstraitType(qbind->quantiles[0].val.type()));
 				}
+				// A descending WITHIN GROUP order (percentile_disc(q) WITHIN GROUP (ORDER BY x
+				// DESC)) lives in QuantileBindData.desc, not in order_bys. Re-emit it as a DESC
+				// sort on the value column so the consumer rebinds the same orientation; without
+				// it the round-trip computes the ascending quantile (e.g. 25 instead of 75).
+				if (qbind->desc && !daexpr.children.empty()) {
+					auto sortf = smeas->add_sorts();
+					TransformExpr(*daexpr.children[0], *sortf->mutable_expr());
+					sortf->set_direction(
+					    substrait::SortField_SortDirection::SortField_SortDirection_SORT_DIRECTION_DESC_NULLS_LAST);
+				}
 			}
 		}
 		smeas->set_function_reference(RegisterFunction(RemapFunctionName(daexpr.function.name), args_types));
