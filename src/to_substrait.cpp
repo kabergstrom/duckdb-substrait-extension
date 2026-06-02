@@ -1301,27 +1301,27 @@ substrait::RelCommon *DuckDBToSubstrait::CreateOutputMapping(vector<int32_t> vec
 
 bool DuckDBToSubstrait::IsPassthroughProjection(LogicalProjection &dproj, idx_t child_column_count,
                                                 bool &needs_output_mapping) {
-	// check if the projection is just pass through of input columns with no reordering
-	needs_output_mapping = true;
-	auto isPassThrough = true;
-	if (child_column_count > dproj.expressions.size()) {
-		return false;
+	// Length of the leading identity prefix: expressions [0..k) are exactly #0, #1, ..., #(k-1).
+	idx_t k = 0;
+	while (k < dproj.expressions.size() && dproj.expressions[k]->type == ExpressionType::BOUND_REF &&
+	       dproj.expressions[k].get()->Cast<BoundReferenceExpression>().index == k) {
+		k++;
 	}
-	idx_t exp_col_idx = 0;
-	for (auto &dexpr : dproj.expressions) {
-		if (dexpr->type != ExpressionType::BOUND_REF) {
-			isPassThrough = false;
+	// A bare emit (no output mapping, just input columns followed by the emitted expressions) is
+	// only valid when every input column is passed through identically and everything after the
+	// prefix is a freshly-computed (non-reference) expression. A reference after the prefix - a
+	// reorder, or a duplicate column such as SELECT s, s - must go through an output mapping, or
+	// the extra/duplicate column would be silently dropped.
+	bool ref_after_prefix = false;
+	for (idx_t i = k; i < dproj.expressions.size(); i++) {
+		if (dproj.expressions[i]->type == ExpressionType::BOUND_REF) {
+			ref_after_prefix = true;
 			break;
 		}
-		auto &dref = dexpr.get()->Cast<BoundReferenceExpression>();
-		if (dref.index != exp_col_idx) {
-			isPassThrough = false;
-			break;
-		}
-		exp_col_idx++;
 	}
-	needs_output_mapping = child_column_count != exp_col_idx;
-	return child_column_count == exp_col_idx && isPassThrough;
+	needs_output_mapping = (k != child_column_count) || ref_after_prefix;
+	// Pure passthrough (skippable): identity over exactly all input columns and nothing else.
+	return k == child_column_count && k == dproj.expressions.size();
 }
 
 substrait::Rel *DuckDBToSubstrait::TransformUnnest(LogicalOperator &dop) {
