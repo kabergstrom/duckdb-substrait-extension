@@ -1901,7 +1901,12 @@ substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop)
 		// it so the round-tripped call rebinds to the same quantile instead of silently changing
 		// the result. The result type tells us whether the original was a scalar quantile or a
 		// list of quantiles.
-		if (daexpr.bind_info) {
+		// Only quantile_disc/quantile_cont expose the quantile as a public argument; median/mad
+		// (and other QuantileBindData users) hard-code their quantile (0.5), so re-emitting it would
+		// produce an unbindable two-argument call. For those, dropping it is lossless - the consumer
+		// rebinds to the same fixed quantile.
+		if (daexpr.bind_info &&
+		    (daexpr.function.name == "quantile_disc" || daexpr.function.name == "quantile_cont")) {
 			if (auto *qbind = dynamic_cast<QuantileBindData *>(daexpr.bind_info.get())) {
 				if (daexpr.return_type.id() == LogicalTypeId::LIST) {
 					Value quantile_list = Value::LIST(LogicalType::DOUBLE, {});
