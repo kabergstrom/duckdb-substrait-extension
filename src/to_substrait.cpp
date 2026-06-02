@@ -1986,6 +1986,11 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 			TransformOrder(dorder, *swindow->add_sorts());
 		}
 		
+		// substrait has no GROUPS frame mode and no frame EXCLUDE clause; carry them per window
+		// function so the consumer can reconstruct them (otherwise GROUPS silently degrades to
+		// ROWS and EXCLUDE is dropped - both produce wrong results).
+		vector<int32_t> frame_codes;
+		bool any_frame_code = false;
 		// Process each window function expression in this group
 		for (auto expr_idx : spec.expression_indices) {
 			auto &dexpr = dwindow.expressions[expr_idx];
@@ -2183,8 +2188,29 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 		// Transform end bound
 		auto upper_bound = swin_func->mutable_upper_bound();
 		TransformWindowBoundary(dwin_expr.end, dwin_expr.end_expr, upper_bound, false);
+
+		// Record GROUPS-ness + EXCLUDE for this function (bit 0 = GROUPS frame, bits 1+ =
+		// WindowExcludeMode). substrait's bounds_type only has ROWS/RANGE, so a GROUPS frame is
+		// emitted as ROWS above and corrected here.
+		auto is_groups = [](WindowBoundary b) {
+			return b == WindowBoundary::CURRENT_ROW_GROUPS || b == WindowBoundary::EXPR_PRECEDING_GROUPS ||
+			       b == WindowBoundary::EXPR_FOLLOWING_GROUPS;
+		};
+		int32_t code = (is_groups(dwin_expr.start) || is_groups(dwin_expr.end)) ? 1 : 0;
+		code |= static_cast<int32_t>(dwin_expr.exclude_clause) << 1;
+		frame_codes.push_back(code);
+		any_frame_code |= (code != 0);
 		}
-		
+
+		if (any_frame_code) {
+			substrait::Expression_Nested_Struct hint;
+			hint.add_fields()->mutable_literal()->set_string("window_frame");
+			for (auto code : frame_codes) {
+				hint.add_fields()->mutable_literal()->set_i32(code);
+			}
+			swindow->mutable_common()->mutable_advanced_extension()->mutable_enhancement()->PackFrom(hint);
+		}
+
 		// Update current_input to chain the next window relation
 		current_input = res.release();
 	}

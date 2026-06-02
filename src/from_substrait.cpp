@@ -627,13 +627,16 @@ OrderByNode SubstraitToDuckDB::TransformOrder(const substrait::SortField &sordf)
 // Reads the DuckDB JoinRefType tag the producer stashed in a rel's
 // common.advanced_extension.enhancement (used for ref types substrait has no native type for,
 // e.g. ASOF / POSITIONAL). Returns "" when no tag is present.
+static bool GetEnhancementHint(const substrait::RelCommon &common, substrait::Expression_Nested_Struct &hint) {
+	return common.has_advanced_extension() && common.advanced_extension().has_enhancement() &&
+	       common.advanced_extension().enhancement().UnpackTo(&hint) && hint.fields_size() >= 1 &&
+	       hint.fields(0).has_literal();
+}
+
 static string GetJoinRefHint(const substrait::RelCommon &common) {
-	if (common.has_advanced_extension() && common.advanced_extension().has_enhancement()) {
-		substrait::Expression_Nested_Struct hint;
-		if (common.advanced_extension().enhancement().UnpackTo(&hint) && hint.fields_size() >= 1 &&
-		    hint.fields(0).has_literal()) {
-			return hint.fields(0).literal().string();
-		}
+	substrait::Expression_Nested_Struct hint;
+	if (GetEnhancementHint(common, hint)) {
+		return hint.fields(0).literal().string();
 	}
 	return "";
 }
@@ -1195,6 +1198,12 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformWindowOp(const substrait::Rel &
 		aliases.push_back(""); // Empty alias, DuckDB will use the original column name
 	}
 	
+	// Per-function GROUPS/EXCLUDE metadata the producer stashed (substrait has neither natively).
+	substrait::Expression_Nested_Struct frame_hint;
+	bool have_frame_hint = GetEnhancementHint(sop.window().common(), frame_hint) &&
+	                       frame_hint.fields(0).literal().string() == "window_frame";
+	int func_idx = 0;
+
 	// Then add the window function expressions
 	for (auto &window_func : sop.window().window_functions()) {
 		// Get the function name
@@ -1301,10 +1310,34 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformWindowOp(const substrait::Rel &
 			}
 		}
 		
+		// Reapply the GROUPS frame mode and EXCLUDE clause the producer recorded out-of-band.
+		if (have_frame_hint && func_idx + 1 < frame_hint.fields_size()) {
+			auto code = frame_hint.fields(func_idx + 1).literal().i32();
+			if (code & 1) {
+				// substrait emitted these as ROWS; promote to the GROUPS variants.
+				auto to_groups = [](WindowBoundary b) {
+					switch (b) {
+					case WindowBoundary::CURRENT_ROW_ROWS:
+						return WindowBoundary::CURRENT_ROW_GROUPS;
+					case WindowBoundary::EXPR_PRECEDING_ROWS:
+						return WindowBoundary::EXPR_PRECEDING_GROUPS;
+					case WindowBoundary::EXPR_FOLLOWING_ROWS:
+						return WindowBoundary::EXPR_FOLLOWING_GROUPS;
+					default:
+						return b; // UNBOUNDED stays
+					}
+				};
+				window_expr->start = to_groups(window_expr->start);
+				window_expr->end = to_groups(window_expr->end);
+			}
+			window_expr->exclude_clause = static_cast<WindowExcludeMode>(code >> 1);
+		}
+		func_idx++;
+
 		// Handle invocation (DISTINCT, etc.)
 		window_expr->distinct =
 			window_func.invocation() == substrait::AggregateFunction_AggregationInvocation_AGGREGATION_INVOCATION_DISTINCT;
-		
+
 		expressions.push_back(std::move(window_expr));
 		aliases.push_back(""); // Empty alias, DuckDB will generate one
 	}
