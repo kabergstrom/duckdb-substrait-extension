@@ -2242,7 +2242,29 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 			}
 			return false;
 		};
-		// Helper function to transform window boundaries
+		// Like FoldWindowOffset but keeps the offset's native Value (any type). RANGE offsets can
+		// be non-integral (e.g. INTERVAL on a date order column); those can't fit substrait's int64
+		// Bound.offset, so they are carried out-of-band in the frame hint instead.
+		std::function<bool(const Expression &, Value &)> FoldWindowOffsetValue =
+		    [this, &FoldWindowOffsetValue](const Expression &expr, Value &result) -> bool {
+			if (expr.IsFoldable()) {
+				Value v;
+				if (ExpressionExecutor::TryEvaluateScalar(context, expr, v) && !v.IsNull()) {
+					result = v;
+					return true;
+				}
+				return false;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				auto &func = expr.Cast<BoundFunctionExpression>();
+				if (func.children.size() == 2) {
+					return FoldWindowOffsetValue(*func.children[1], result);
+				}
+			}
+			return false;
+		};
+		// Helper function to transform window boundaries. RANGE preceding/following only set the
+		// bound shape here (offset 0); their real offset value is emitted to the frame hint below.
 		auto TransformWindowBoundary = [&FoldWindowOffset](WindowBoundary boundary_type,
 		                                   const unique_ptr<Expression>& boundary_expr,
 		                                   substrait::Expression_WindowFunction_Bound* bound,
@@ -2257,8 +2279,10 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 			case WindowBoundary::CURRENT_ROW_GROUPS:
 				bound->mutable_current_row();
 				break;
-			case WindowBoundary::EXPR_PRECEDING_ROWS:
 			case WindowBoundary::EXPR_PRECEDING_RANGE:
+				bound->mutable_preceding()->set_offset(0);
+				break;
+			case WindowBoundary::EXPR_PRECEDING_ROWS:
 			case WindowBoundary::EXPR_PRECEDING_GROUPS:
 				if (boundary_expr) {
 					int64_t offset;
@@ -2271,8 +2295,10 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 					throw InternalException("Window boundary expression missing for PRECEDING");
 				}
 				break;
-			case WindowBoundary::EXPR_FOLLOWING_ROWS:
 			case WindowBoundary::EXPR_FOLLOWING_RANGE:
+				bound->mutable_following()->set_offset(0);
+				break;
+			case WindowBoundary::EXPR_FOLLOWING_ROWS:
 			case WindowBoundary::EXPR_FOLLOWING_GROUPS:
 				if (boundary_expr) {
 					int64_t offset;
@@ -2322,6 +2348,24 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 		} else {
 			filter_field->mutable_literal()->mutable_null()->mutable_bool_();
 		}
+		// RANGE bound offsets (possibly non-integral, e.g. INTERVAL) carried out-of-band: a literal
+		// for a *_RANGE preceding/following bound, a null literal otherwise. The consumer rebuilds
+		// the RANGE bound's start_expr/end_expr from these instead of the int64 Bound.offset.
+		auto emit_range_offset = [&](WindowBoundary b, const unique_ptr<Expression> &off_expr) {
+			auto field = frame_hint.add_fields();
+			bool is_range = (b == WindowBoundary::EXPR_PRECEDING_RANGE || b == WindowBoundary::EXPR_FOLLOWING_RANGE);
+			Value v;
+			if (is_range && off_expr && FoldWindowOffsetValue(*off_expr, v)) {
+				TransformConstant(v, *field);
+				emit_frame_hint = true;
+			} else if (is_range) {
+				throw NotImplementedException("Only constant offsets are supported for window bounds");
+			} else {
+				field->mutable_literal()->mutable_null()->mutable_bool_();
+			}
+		};
+		emit_range_offset(dwin_expr.start, dwin_expr.start_expr);
+		emit_range_offset(dwin_expr.end, dwin_expr.end_expr);
 		emit_frame_hint |= (code != 0 || dwin_expr.filter_expr != nullptr);
 		}
 

@@ -1408,14 +1408,29 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformWindowOp(const substrait::Rel &
 			}
 		}
 		
-		// Reapply the GROUPS frame mode, EXCLUDE clause, IGNORE NULLS, and FILTER the producer
-		// recorded out-of-band as a [code, filter] pair per window function (field 0 is the tag).
-		if (have_frame_hint && 1 + func_idx * 2 < frame_hint.fields_size()) {
-			auto code = frame_hint.fields(1 + func_idx * 2).literal().i32();
-			auto &filter_field = frame_hint.fields(2 + func_idx * 2);
+		// Reapply the GROUPS frame mode, EXCLUDE clause, IGNORE NULLS, FILTER, and RANGE offset
+		// values the producer recorded out-of-band as a [code, filter, start_off, end_off] tuple
+		// per window function (field 0 is the tag).
+		if (have_frame_hint && 1 + func_idx * 4 < frame_hint.fields_size()) {
+			auto code = frame_hint.fields(1 + func_idx * 4).literal().i32();
+			auto &filter_field = frame_hint.fields(2 + func_idx * 4);
 			if (!(filter_field.has_literal() && filter_field.literal().has_null())) {
 				window_expr->filter_expr = TransformExpr(filter_field);
 			}
+			// Restore RANGE bound offsets (substrait's int64 Bound.offset can't hold an INTERVAL
+			// etc.); the producer wrote a placeholder offset of 0 and carried the real value here.
+			auto restore_range_offset = [&](int field_idx, unique_ptr<ParsedExpression> &expr_slot) {
+				if (field_idx >= frame_hint.fields_size()) {
+					return;
+				}
+				auto &fld = frame_hint.fields(field_idx);
+				if (fld.has_literal() && fld.literal().has_null()) {
+					return;
+				}
+				expr_slot = make_uniq<ConstantExpression>(TransformLiteralToValue(fld.literal()));
+			};
+			restore_range_offset(3 + func_idx * 4, window_expr->start_expr);
+			restore_range_offset(4 + func_idx * 4, window_expr->end_expr);
 			if (code & 1) {
 				// substrait emitted these as ROWS; promote to the GROUPS variants.
 				auto to_groups = [](WindowBoundary b) {
