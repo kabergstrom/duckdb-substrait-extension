@@ -77,7 +77,8 @@ string DuckDBToSubstrait::SerializeToJson() const {
 	string serialized;
 	auto success = google::protobuf::util::MessageToJsonString(plan, &serialized);
 	if (!success.ok()) {
-		throw InternalException("It was not possible to serialize the substrait plan");
+		throw SerializationException("It was not possible to serialize the substrait plan to JSON: " +
+		                             success.ToString());
 	}
 	return serialized;
 }
@@ -1509,8 +1510,8 @@ substrait::Rel *DuckDBToSubstrait::TransformComparisonJoin(LogicalOperator &dop)
 		TagJoinRefType(sjoin->mutable_common(), "asof");
 	}
 
-	// RIGHT_SEMI is equivalent to LEFT_SEMI with swapped children
-	bool is_right_semi = djoin.join_type == JoinType::RIGHT_SEMI;
+	// RIGHT_SEMI / RIGHT_ANTI are equivalent to LEFT_SEMI / LEFT_ANTI with swapped children.
+	bool is_right_semi = djoin.join_type == JoinType::RIGHT_SEMI || djoin.join_type == JoinType::RIGHT_ANTI;
 	idx_t left_child_idx = is_right_semi ? 1 : 0;
 	idx_t right_child_idx = is_right_semi ? 0 : 1;
 	
@@ -1631,8 +1632,10 @@ substrait::Rel *DuckDBToSubstrait::TransformComparisonJoin(LogicalOperator &dop)
 }
 
 bool DuckDBToSubstrait::IsLeftOnlyJoin(JoinType join_type) {
-	// RIGHT_SEMI reaches here only after its children were swapped, so it too is left-only.
-	return join_type == JoinType::SEMI || join_type == JoinType::RIGHT_SEMI || join_type == JoinType::ANTI;
+	// RIGHT_SEMI/RIGHT_ANTI reach here only after their children were swapped, so they too are
+	// left-only.
+	return join_type == JoinType::SEMI || join_type == JoinType::RIGHT_SEMI || join_type == JoinType::ANTI ||
+	       join_type == JoinType::RIGHT_ANTI;
 }
 
 void DuckDBToSubstrait::TagJoinRefType(substrait::RelCommon *common, const string &tag) {
@@ -1666,6 +1669,10 @@ void DuckDBToSubstrait::SetJoinType(JoinType join_type, substrait::JoinRel *sjoi
 		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_SEMI);
 		break;
 	case JoinType::ANTI:
+		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_ANTI);
+		break;
+	case JoinType::RIGHT_ANTI:
+		// Convert RIGHT_ANTI to LEFT_ANTI since we swapped the children
 		sjoin->set_type(substrait::JoinRel::JoinType::JoinRel_JoinType_JOIN_TYPE_LEFT_ANTI);
 		break;
 	case JoinType::MARK:
@@ -1739,6 +1746,56 @@ substrait::Rel *DuckDBToSubstrait::TransformPositionalJoin(LogicalOperator &dop)
 	sub_cross_prod->set_allocated_right(TransformOp(*dop.children[1]));
 	TagJoinRefType(sub_cross_prod->mutable_common(), "positional");
 	return rel;
+}
+
+substrait::Rel *DuckDBToSubstrait::TransformDelimJoin(LogicalOperator &dop) {
+	auto &djoin = dop.Cast<LogicalComparisonJoin>();
+	// A delim join decorrelates a subquery: the de-duplicated side (the LHS, or the RHS when
+	// delim_flipped) is the delim source, whose duplicate_eliminated_columns are fed - as their
+	// distinct values - into the DELIM_GET magnets in the other side. We re-materialise each
+	// magnet as DISTINCT(project(those columns, source)) (see TransformDelimGet), turning the
+	// whole thing into a plain comparison join over standard relational algebra the consumer can
+	// rebuild. Push the source so the DELIM_GET(s) hit while transforming the children know what
+	// to emit. (The resolver resolves duplicate_eliminated_columns against this same side.)
+	auto source_idx = djoin.delim_flipped ? 1 : 0;
+	delim_source_stack.push_back(DelimContext {dop.children[source_idx].get(), &djoin.duplicate_eliminated_columns});
+	auto result = TransformComparisonJoin(dop);
+	delim_source_stack.pop_back();
+	return result;
+}
+
+substrait::Rel *DuckDBToSubstrait::TransformDelimGet(LogicalOperator &dop) {
+	if (delim_source_stack.empty()) {
+		throw NotImplementedException("DELIM_GET encountered outside of a DELIM_JOIN");
+	}
+	auto &ctx = delim_source_stack.back();
+	auto &source = *ctx.source;
+	auto &dup_cols = *ctx.dup_elim_cols;
+
+	// project(duplicate_eliminated_columns) over a fresh emission of the delim source. The
+	// dup-elim columns are positional references into the source's output, so they transform with
+	// no offset; the emit mapping keeps only those projected expressions.
+	auto proj_rel = new substrait::Rel();
+	auto projection = proj_rel->mutable_project();
+	projection->set_allocated_input(TransformOp(source));
+	auto src_ncols = source.types.size();
+	vector<int32_t> proj_mapping;
+	for (idx_t i = 0; i < dup_cols.size(); i++) {
+		TransformExpr(*dup_cols[i], *projection->add_expressions());
+		proj_mapping.push_back(static_cast<int32_t>(src_ncols + i));
+	}
+	projection->set_allocated_common(CreateOutputMapping(proj_mapping));
+
+	// group-by-all aggregate (no measures) = the distinct delim values the magnet produced.
+	auto agg_rel = new substrait::Rel();
+	auto saggr = agg_rel->mutable_aggregate();
+	saggr->set_allocated_input(proj_rel);
+	auto sgrp = saggr->add_groupings();
+	for (idx_t i = 0; i < dup_cols.size(); i++) {
+		CreateFieldRef(saggr->add_grouping_expressions(), i);
+		sgrp->add_expression_references(static_cast<uint32_t>(i));
+	}
+	return agg_rel;
 }
 
 substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop) {
@@ -2966,6 +3023,10 @@ substrait::Rel *DuckDBToSubstrait::TransformOp(LogicalOperator &dop) {
 		return TransformDeleteTable(dop);
 	case LogicalOperatorType::LOGICAL_CTE_REF:
 		return TransformCTERef(dop);
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+		return TransformDelimJoin(dop);
+	case LogicalOperatorType::LOGICAL_DELIM_GET:
+		return TransformDelimGet(dop);
 	default:
 		throw NotImplementedException(LogicalOperatorToString(dop.type));
 	}

@@ -67,6 +67,16 @@ private:
 	substrait::Rel *TransformComparisonJoin(LogicalOperator &dop);
 	substrait::Rel *TransformAnyJoin(LogicalOperator &dop);
 	substrait::Rel *TransformPositionalJoin(LogicalOperator &dop);
+	//! DELIM_JOIN: emit as an ordinary join, re-materialising each DELIM_GET magnet as
+	//! DISTINCT(project(duplicate_eliminated_columns, delim source)) — "de-magnet" rewrite.
+	substrait::Rel *TransformDelimJoin(LogicalOperator &dop);
+	substrait::Rel *TransformDelimGet(LogicalOperator &dop);
+	//! The delim source + its duplicate-eliminated columns for the DELIM_GET(s) currently in scope.
+	struct DelimContext {
+		LogicalOperator *source;
+		vector<unique_ptr<Expression>> *dup_elim_cols;
+	};
+	vector<DelimContext> delim_source_stack;
 	//! Tags a join/cross rel's common.advanced_extension with the DuckDB JoinRefType (asof,
 	//! positional) so the consumer can rebuild a ref type that substrait has no native type for.
 	void TagJoinRefType(substrait::RelCommon *common, const string &tag);
