@@ -11,6 +11,8 @@
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "core_functions/aggregate/quantile_helpers.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
@@ -2596,6 +2598,24 @@ void DuckDBToSubstrait::TransformParquetScanToSubstrait(LogicalGet &dget, substr
 	sget->set_allocated_base_schema(base_schema);
 }
 
+substrait::Rel *DuckDBToSubstrait::TransformColumnDataGet(LogicalOperator &dop) {
+	// CHUNK_GET scans a materialized result (e.g. the column metadata DESCRIBE computes at bind
+	// time). The rows are constants, so emit them as a virtual table of literal expression rows
+	// that the consumer rebuilds into a ValueRelation.
+	auto &cdg = dop.Cast<LogicalColumnDataGet>();
+	auto rel = new substrait::Rel();
+	auto virtual_table = rel->mutable_read()->mutable_virtual_table();
+	auto col_count = cdg.chunk_types.size();
+	auto rows = cdg.collection->GetRows();
+	for (idx_t r = 0; r < rows.size(); r++) {
+		auto row = virtual_table->add_expressions();
+		for (idx_t c = 0; c < col_count; c++) {
+			TransformConstant(rows.GetValue(c, r), *row->add_fields());
+		}
+	}
+	return rel;
+}
+
 substrait::Rel *DuckDBToSubstrait::TransformDummyScan() {
 	// I just have to turn the dummy scan to emit one garbage row, the projection will take care of the rest
 	auto get_rel = new substrait::Rel();
@@ -3098,6 +3118,8 @@ substrait::Rel *DuckDBToSubstrait::TransformOp(LogicalOperator &dop) {
 		return TransformCTERef(dop);
 	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 		return TransformMaterializedCTE(dop);
+	case LogicalOperatorType::LOGICAL_CHUNK_GET:
+		return TransformColumnDataGet(dop);
 	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		return TransformDelimJoin(dop);
 	case LogicalOperatorType::LOGICAL_DELIM_GET:

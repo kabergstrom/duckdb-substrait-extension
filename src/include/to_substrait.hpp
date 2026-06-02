@@ -58,6 +58,9 @@ private:
 	//! A materialized CTE encountered mid-plan (inside a union/subquery): emit its body as a
 	//! top-level plan relation and return the transformed CTE-consuming body.
 	substrait::Rel *TransformMaterializedCTE(LogicalOperator &dop);
+	//! CHUNK_GET (a scan over a materialized ColumnDataCollection, e.g. a DESCRIBE result): emit
+	//! the rows as a virtual table of literal expression rows.
+	substrait::Rel *TransformColumnDataGet(LogicalOperator &dop);
 
 	//! Methods to Transform Logical Operators to Substrait Relations
 	substrait::Rel *TransformOp(LogicalOperator &dop);
