@@ -94,6 +94,9 @@ private:
 	substrait::Rel *TransformWindow(LogicalOperator &dop);
 	substrait::Rel *TransformExpressionGet(LogicalOperator &dop);
 	substrait::Rel *TransformGet(LogicalOperator &dop);
+	//! Emit the column projection-pushdown mask a LogicalGet recorded, so the consumer can
+	//! restrict/reorder a rebuilt scan's columns to match the indices its parents reference.
+	void EmitGetProjection(LogicalGet &dget, substrait::ReadRel *sget);
 	substrait::Rel *TransformCrossProduct(LogicalOperator &dop);
 	substrait::Rel *TransformUnion(LogicalOperator &dop);
 	substrait::Rel *TransformDistinct(LogicalOperator &dop);

@@ -2719,54 +2719,12 @@ substrait::Rel *DuckDBToSubstrait::TransformEmptyResult(LogicalOperator &dop) {
 	return get_rel;
 }
 
-substrait::Rel *DuckDBToSubstrait::TransformGet(LogicalOperator &dop) {
-	auto get_rel = new substrait::Rel();
-	auto &dget = dop.Cast<LogicalGet>();
-
-	if (!dget.function.get_bind_info) {
-		// Table functions such as range()/generate_series() have no get_bind_info and no
-		// native substrait representation. Encode the function name and its positional
-		// argument values into an extension table so the consumer can rebuild the call.
-		auto sget = get_rel->mutable_read();
-		auto base_schema = new substrait::NamedStruct();
-		auto type_info = new substrait::Type_Struct();
-		type_info->set_nullability(substrait::Type_Nullability_NULLABILITY_REQUIRED);
-		for (idx_t i = 0; i < dget.names.size(); i++) {
-			base_schema->add_names(dget.names[i]);
-			auto depth_names = DepthFirstNames(dget.returned_types[i]);
-			for (auto &name : depth_names) {
-				base_schema->add_names(name);
-			}
-			*type_info->add_types() = DuckToSubstraitType(dget.returned_types[i], nullptr, false, false);
-		}
-		base_schema->set_allocated_struct_(type_info);
-		sget->set_allocated_base_schema(base_schema);
-
-		substrait::Expression_Nested_Struct call;
-		call.add_fields()->mutable_literal()->set_string(dget.function.name);
-		for (auto &param : dget.parameters) {
-			TransformConstant(param, *call.add_fields());
-		}
-		sget->mutable_extension_table()->mutable_detail()->PackFrom(call);
-		return get_rel;
-	}
-	auto bind_info = dget.function.get_bind_info(dget.bind_data.get());
-	auto sget = get_rel->mutable_read();
-
-	if (!dget.table_filters.filters.empty()) {
-		// Pushdown filter
-		auto filter = CreateConjunction(dget.table_filters.filters,
-		                                [&](const std::pair<const idx_t, unique_ptr<TableFilter>> &in) {
-			                                auto col_idx = in.first;
-			                                auto return_type = dget.returned_types[col_idx];
-			                                auto &inside_filter = *in.second;
-			                                return TransformFilter(col_idx, return_type, inside_filter, return_type);
-		                                });
-		sget->set_allocated_filter(filter);
-	}
-
+void DuckDBToSubstrait::EmitGetProjection(LogicalGet &dget, substrait::ReadRel *sget) {
+	// A LogicalGet records the columns it actually outputs (projection pushdown). Parents
+	// reference columns by position in that pushed-down output, so the consumer must restrict
+	// and reorder the rebuilt scan's full native schema to match. Encode the kept native column
+	// indices as a StructSelect mask.
 	if (!dget.projection_ids.empty()) {
-		// Projection Pushdown
 		auto projection = new substrait::Expression_MaskExpression();
 		// fixme: whatever this means
 		projection->set_maintain_singular_struct(true);
@@ -2803,6 +2761,59 @@ substrait::Rel *DuckDBToSubstrait::TransformGet(LogicalOperator &dop) {
 			sget->set_allocated_projection(projection);
 		}
 	}
+}
+
+substrait::Rel *DuckDBToSubstrait::TransformGet(LogicalOperator &dop) {
+	auto get_rel = new substrait::Rel();
+	auto &dget = dop.Cast<LogicalGet>();
+
+	if (!dget.function.get_bind_info) {
+		// Table functions such as range()/generate_series() have no get_bind_info and no
+		// native substrait representation. Encode the function name and its positional
+		// argument values into an extension table so the consumer can rebuild the call.
+		auto sget = get_rel->mutable_read();
+		auto base_schema = new substrait::NamedStruct();
+		auto type_info = new substrait::Type_Struct();
+		type_info->set_nullability(substrait::Type_Nullability_NULLABILITY_REQUIRED);
+		for (idx_t i = 0; i < dget.names.size(); i++) {
+			base_schema->add_names(dget.names[i]);
+			auto depth_names = DepthFirstNames(dget.returned_types[i]);
+			for (auto &name : depth_names) {
+				base_schema->add_names(name);
+			}
+			*type_info->add_types() = DuckToSubstraitType(dget.returned_types[i], nullptr, false, false);
+		}
+		base_schema->set_allocated_struct_(type_info);
+		sget->set_allocated_base_schema(base_schema);
+
+		substrait::Expression_Nested_Struct call;
+		call.add_fields()->mutable_literal()->set_string(dget.function.name);
+		for (auto &param : dget.parameters) {
+			TransformConstant(param, *call.add_fields());
+		}
+		sget->mutable_extension_table()->mutable_detail()->PackFrom(call);
+		// The function is rebuilt with its full native schema; emit the projection-pushdown mask
+		// so the consumer restricts/reorders its columns to the set this Get actually output,
+		// keeping positional references from parent Filter/Project relations valid.
+		EmitGetProjection(dget, sget);
+		return get_rel;
+	}
+	auto bind_info = dget.function.get_bind_info(dget.bind_data.get());
+	auto sget = get_rel->mutable_read();
+
+	if (!dget.table_filters.filters.empty()) {
+		// Pushdown filter
+		auto filter = CreateConjunction(dget.table_filters.filters,
+		                                [&](const std::pair<const idx_t, unique_ptr<TableFilter>> &in) {
+			                                auto col_idx = in.first;
+			                                auto return_type = dget.returned_types[col_idx];
+			                                auto &inside_filter = *in.second;
+			                                return TransformFilter(col_idx, return_type, inside_filter, return_type);
+		                                });
+		sget->set_allocated_filter(filter);
+	}
+
+	EmitGetProjection(dget, sget);
 
 	// Add Table Schema
 	switch (bind_info.type) {
