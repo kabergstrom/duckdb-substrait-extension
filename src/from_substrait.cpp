@@ -308,9 +308,13 @@ unique_ptr<ParsedExpression> SubstraitToDuckDB::TransformScalarFunctionExpr(cons
 		if (children.size() >= 2 && children[1]->GetExpressionClass() == ExpressionClass::CONSTANT) {
 			num_params = children[1]->Cast<ConstantExpression>().value.GetValue<int32_t>();
 		}
+		// DuckDB assigns lambda parameters bound-reference indices right-to-left (the parameter
+		// declared at position i gets index num_params-1-i). The producer encoded body references
+		// by bound-ref index (__lambda_pN == bound-ref N), so the declaration list must be reversed
+		// for the re-bound indices to line up - otherwise a 2-arg reduce lambda swaps its operands.
 		vector<string> params;
 		for (idx_t i = 0; i < num_params; i++) {
-			params.push_back("__lambda_p" + to_string(i));
+			params.push_back("__lambda_p" + to_string(num_params - 1 - i));
 		}
 		return make_uniq<LambdaExpression>(std::move(params), std::move(children[0]));
 	}
