@@ -221,6 +221,12 @@ private:
 	//! Number of parameters of the lambda whose body is currently being transformed (so a bound
 	//! reference can be tagged with its parameter index for multi-parameter lambdas).
 	idx_t lambda_param_count = 0;
+	//! Captured outer columns of the current lambda (children beyond the list argument). A bound
+	//! reference in the body at index >= lambda_param_count is the (index - lambda_param_count)-th
+	//! capture; it is emitted as the corresponding outer-column reference.
+	vector<Expression *> lambda_captures;
+	//! Column offset to use when emitting a capture's outer-column reference.
+	uint64_t lambda_capture_offset = 0;
 
 	//! Variables used to register functions
 	unordered_map<string, uint64_t> functions_map;

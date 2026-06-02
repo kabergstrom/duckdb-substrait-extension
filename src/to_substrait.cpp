@@ -417,14 +417,25 @@ void DuckDBToSubstrait::TransformBoundRefExpression(Expression &dexpr, substrait
                                                     uint64_t col_offset) {
 	auto &dref = dexpr.Cast<BoundReferenceExpression>();
 	if (in_lambda_body && dref.index < lambda_param_count) {
-		// Inside a (no-capture) lambda body, a bound reference whose index is below the parameter
-		// count is a lambda parameter; emit it as a marker carrying its parameter index so
-		// multi-parameter lambdas (e.g. list_reduce (x, y) -> ...) round-trip.
+		// Inside a lambda body, a bound reference whose index is below the parameter count is a
+		// lambda parameter; emit it as a marker carrying its parameter index so multi-parameter
+		// lambdas (e.g. list_reduce (x, y) -> ...) round-trip.
 		auto param_fun = sexpr.mutable_scalar_function();
 		param_fun->add_arguments()->mutable_value()->mutable_literal()->set_i32(static_cast<int32_t>(dref.index));
 		vector<::substrait::Type> no_args;
 		param_fun->set_function_reference(RegisterFunction("__substrait_lambda_param__", no_args));
 		*param_fun->mutable_output_type() = DuckToSubstraitType(dref.return_type);
+		return;
+	}
+	if (in_lambda_body && dref.index >= lambda_param_count) {
+		// A reference at or above the parameter count is a captured outer column; emit the
+		// corresponding outer reference (with the lambda context disabled so it is a plain field
+		// reference into the enclosing relation, which the lambda re-captures by position).
+		auto capture_idx = dref.index - lambda_param_count;
+		auto saved_in_lambda = in_lambda_body;
+		in_lambda_body = false;
+		TransformExpr(*lambda_captures[capture_idx], sexpr, lambda_capture_offset);
+		in_lambda_body = saved_in_lambda;
 		return;
 	}
 	CreateFieldRef(&sexpr, dref.index + col_offset);
@@ -546,8 +557,8 @@ void DuckDBToSubstrait::TransformFunctionExpression(Expression &dexpr, substrait
 		// as a clean boundary. Multi-parameter and index lambdas with no captures DO round-trip.
 		idx_t base_params = is_multi_param_lambda ? 2 : 1;
 		idx_t num_params = base_params + (bind.has_index ? 1 : 0);
-		if (!bind.lambda_expr || dfun.children.size() != 1 || bind.has_initial) {
-			throw NotImplementedException("Lambdas with captured columns or an initial value are not supported by "
+		if (!bind.lambda_expr || bind.has_initial) {
+			throw NotImplementedException("Lambdas with an explicit initial value are not supported by "
 			                              "to_substrait (function '" +
 			                              function_name + "')");
 		}
@@ -557,15 +568,26 @@ void DuckDBToSubstrait::TransformFunctionExpression(Expression &dexpr, substrait
 		TransformExpr(*dfun.children[0], *list_arg->mutable_value(), col_offset);
 		args_types.emplace_back(DuckToSubstraitType(dfun.children[0]->return_type));
 
+		// Children beyond the list argument are captured outer columns; the lambda body refers to
+		// them by bound-reference index >= num_params (see TransformBoundRefExpression).
 		auto lambda_arg = sfun->add_arguments();
 		auto lambda_marker = lambda_arg->mutable_value()->mutable_scalar_function();
 		auto saved_in_lambda = in_lambda_body;
 		auto saved_param_count = lambda_param_count;
+		auto saved_captures = lambda_captures;
+		auto saved_capture_offset = lambda_capture_offset;
 		in_lambda_body = true;
 		lambda_param_count = num_params;
+		lambda_captures.clear();
+		for (idx_t i = 1; i < dfun.children.size(); i++) {
+			lambda_captures.push_back(dfun.children[i].get());
+		}
+		lambda_capture_offset = col_offset;
 		TransformExpr(*bind.lambda_expr, *lambda_marker->add_arguments()->mutable_value());
 		in_lambda_body = saved_in_lambda;
 		lambda_param_count = saved_param_count;
+		lambda_captures = saved_captures;
+		lambda_capture_offset = saved_capture_offset;
 		// Carry the parameter count so the consumer rebuilds an N-parameter lambda.
 		lambda_marker->add_arguments()->mutable_value()->mutable_literal()->set_i32(static_cast<int32_t>(num_params));
 		vector<::substrait::Type> marker_types {DuckToSubstraitType(bind.lambda_expr->return_type)};
