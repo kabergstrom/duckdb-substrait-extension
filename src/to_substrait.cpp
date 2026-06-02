@@ -2350,8 +2350,12 @@ substrait::Type DuckDBToSubstrait::DuckToSubstraitType(const LogicalType &type, 
 		return s_type;
 	}
 	case LogicalTypeId::ENUM: {
+		// Carry the enum definition (ENUM('a','b',...)) as an extension type so the consumer can
+		// rebuild it via the SQL parser; without a registered type_reference the consumer hits
+		// "Unknown user-defined type reference".
 		auto enum_type = new substrait::Type_UserDefined;
 		enum_type->set_nullability(type_nullability);
+		enum_type->set_type_reference(RegisterType(type.ToString()));
 		s_type.set_allocated_user_defined(enum_type);
 		return s_type;
 	}
