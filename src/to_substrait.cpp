@@ -11,6 +11,7 @@
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
+#include "core_functions/aggregate/quantile_helpers.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -1842,7 +1843,13 @@ substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop)
 		// than as arguments (e.g. bitstring_agg's min/max range). Those parameters are not
 		// representable, so emitting the aggregate would silently change results on a
 		// round-trip (a materialization/caching hazard). Reject them as a clean boundary.
-		if (daexpr.function.name == "bitstring_agg") {
+		// quantile_disc/quantile_cont fold their quantile into the header-visible QuantileBindData
+		// (recovered below), but bitstring_agg, approx_quantile and reservoir_quantile keep theirs
+		// in bind-data structs defined in .cpp files we cannot reach - so emitting them would drop
+		// the parameter and silently change the result. Reject those as a clean boundary rather
+		// than produce a wrong/unbindable plan.
+		if (daexpr.function.name == "bitstring_agg" || daexpr.function.name == "approx_quantile" ||
+		    daexpr.function.name == "reservoir_quantile") {
 			throw NotImplementedException("Aggregate '" + daexpr.function.name +
 			                              "' carries non-representable parameters in its bind data and is not "
 			                              "supported by to_substrait");
@@ -1854,6 +1861,30 @@ substrait::Rel *DuckDBToSubstrait::TransformAggregateGroup(LogicalOperator &dop)
 			auto s_arg = smeas->add_arguments();
 			args_types.emplace_back(DuckToSubstraitType(darg->return_type));
 			TransformExpr(*darg, *s_arg->mutable_value());
+		}
+		// Quantile aggregates fold their quantile argument (e.g. the 0.5 in approx_quantile(x,
+		// 0.5)) into bind data during binding, leaving only the value column as a child. Recover
+		// it so the round-tripped call rebinds to the same quantile instead of silently changing
+		// the result. The result type tells us whether the original was a scalar quantile or a
+		// list of quantiles.
+		if (daexpr.bind_info) {
+			if (auto *qbind = dynamic_cast<QuantileBindData *>(daexpr.bind_info.get())) {
+				if (daexpr.return_type.id() == LogicalTypeId::LIST) {
+					Value quantile_list = Value::LIST(LogicalType::DOUBLE, {});
+					vector<Value> qs;
+					for (auto &q : qbind->quantiles) {
+						qs.push_back(q.val);
+					}
+					quantile_list = Value::LIST(LogicalType::DOUBLE, std::move(qs));
+					auto s_arg = smeas->add_arguments();
+					TransformConstant(quantile_list, *s_arg->mutable_value());
+					args_types.emplace_back(DuckToSubstraitType(quantile_list.type()));
+				} else if (!qbind->quantiles.empty()) {
+					auto s_arg = smeas->add_arguments();
+					TransformConstant(qbind->quantiles[0].val, *s_arg->mutable_value());
+					args_types.emplace_back(DuckToSubstraitType(qbind->quantiles[0].val.type()));
+				}
+			}
 		}
 		smeas->set_function_reference(RegisterFunction(RemapFunctionName(daexpr.function.name), args_types));
 		if (daexpr.aggr_type == AggregateType::DISTINCT) {

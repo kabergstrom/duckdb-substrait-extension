@@ -9,6 +9,9 @@ include_directories(src/include)
 
 include_directories(third_party/substrait)
 include_directories(third_party/)
+# core_functions internal headers (e.g. QuantileBindData) so quantile aggregates can recover
+# their bind-data parameters. The extension is built against its pinned duckdb submodule.
+include_directories(duckdb/extension/core_functions/include)
 
 set(PROTOBUF_SOURCES
     third_party/google/protobuf/any.cc
