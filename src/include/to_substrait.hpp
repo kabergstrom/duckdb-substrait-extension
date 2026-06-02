@@ -112,6 +112,12 @@ private:
 	substrait::Rel *TransformInsertTable(LogicalOperator &dop);
 	substrait::Rel *TransformDeleteTable(LogicalOperator &dop);
 	substrait::Rel *TransformCTERef(LogicalOperator &dop);
+	//! WITH RECURSIVE: emit base UNION[ALL] recursive as a SetRel tagged with the CTE name, and
+	//! emit the recursive self-reference (a CTE_REF) as a tagged read of the CTE name.
+	substrait::Rel *TransformRecursiveCTE(LogicalOperator &dop);
+	//! table_index -> name for recursive CTEs in scope, so a CTE_REF can be recognised as the
+	//! recursive self-reference.
+	unordered_map<idx_t, string> recursive_cte_names;
 	static vector<LogicalType>::size_type GetColumnCount(LogicalOperator &dop);
 	static substrait::Rel *TransformDummyScan();
 	substrait::Rel *TransformEmptyResult(LogicalOperator &dop);

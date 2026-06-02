@@ -84,6 +84,12 @@ private:
 	                                    const google::protobuf::RepeatedPtrField<std::string> *names = nullptr);
 	shared_ptr<Relation> TransformWriteOp(const substrait::Rel &sop);
 	shared_ptr<Relation> TransformReferenceOp(const substrait::Rel &sop);
+	//! Rebuilds a recursive CTE (a SetRel tagged "recursive_cte") as a RecursiveCTENode wrapped
+	//! in a QueryRelation; the recursive term's self-reference is a RecursiveSelfRefRelation.
+	shared_ptr<Relation> TransformRecursiveCTE(const substrait::Rel &sop);
+	//! Self-reference placeholders created while building the current recursive term, flipped to
+	//! emit BaseTableRef(ctename) before the final GetQueryNode().
+	vector<shared_ptr<Relation>> pending_recursive_self_refs;
 
 	//! Transform Substrait Expressions to DuckDB Expressions
 	unique_ptr<ParsedExpression> TransformExpr(const substrait::Expression &sexpr,
