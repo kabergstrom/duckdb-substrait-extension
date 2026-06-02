@@ -41,8 +41,48 @@
 #include "duckdb/main/relation/order_relation.hpp"
 #include "duckdb/main/relation/projection_relation.hpp"
 #include "duckdb/main/relation/setop_relation.hpp"
+#include "duckdb/main/relation/query_relation.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/common_table_expression_info.hpp"
 
 namespace duckdb {
+
+//! A placeholder relation for a recursive CTE's self-reference. It does not bind to the catalog;
+//! it just reports the CTE's columns and renders as a table reference to the CTE name, which
+//! resolves once embedded inside the enclosing RecursiveCTENode.
+class RecursiveSelfRefRelation : public Relation {
+public:
+	RecursiveSelfRefRelation(const shared_ptr<ClientContext> &context, string cte_name_p,
+	                         vector<ColumnDefinition> columns_p)
+	    : Relation(context, RelationType::SUBQUERY_RELATION), cte_name(std::move(cte_name_p)),
+	      columns(std::move(columns_p)) {
+	}
+	string cte_name;
+	vector<ColumnDefinition> columns;
+
+	const vector<ColumnDefinition> &Columns() override {
+		return columns;
+	}
+	unique_ptr<QueryNode> GetQueryNode() override {
+		auto select = make_uniq<SelectNode>();
+		select->select_list.push_back(make_uniq<StarExpression>());
+		select->from_table = GetTableRef();
+		return std::move(select);
+	}
+	unique_ptr<TableRef> GetTableRef() override {
+		auto ref = make_uniq<BaseTableRef>();
+		ref->table_name = cte_name;
+		return std::move(ref);
+	}
+	string ToString(idx_t depth) override {
+		return "RecursiveSelfRef(" + cte_name + ")";
+	}
+};
+
 const std::unordered_map<std::string, std::string> SubstraitToDuckDB::function_names_remap = {
     {"modulus", "mod"},      {"std_dev", "stddev"},     {"starts_with", "prefix"},
     {"ends_with", "suffix"}, {"substring", "substr"},   {"char_length", "length"},
@@ -627,13 +667,16 @@ OrderByNode SubstraitToDuckDB::TransformOrder(const substrait::SortField &sordf)
 // Reads the DuckDB JoinRefType tag the producer stashed in a rel's
 // common.advanced_extension.enhancement (used for ref types substrait has no native type for,
 // e.g. ASOF / POSITIONAL). Returns "" when no tag is present.
+static bool GetEnhancementHint(const substrait::RelCommon &common, substrait::Expression_Nested_Struct &hint) {
+	return common.has_advanced_extension() && common.advanced_extension().has_enhancement() &&
+	       common.advanced_extension().enhancement().UnpackTo(&hint) && hint.fields_size() >= 1 &&
+	       hint.fields(0).has_literal();
+}
+
 static string GetJoinRefHint(const substrait::RelCommon &common) {
-	if (common.has_advanced_extension() && common.advanced_extension().has_enhancement()) {
-		substrait::Expression_Nested_Struct hint;
-		if (common.advanced_extension().enhancement().UnpackTo(&hint) && hint.fields_size() >= 1 &&
-		    hint.fields(0).has_literal()) {
-			return hint.fields(0).literal().string();
-		}
+	substrait::Expression_Nested_Struct hint;
+	if (GetEnhancementHint(common, hint)) {
+		return hint.fields(0).literal().string();
 	}
 	return "";
 }
@@ -929,6 +972,17 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformReadOp(const substrait::Rel &so
 	auto &sget = sop.read();
 	shared_ptr<Relation> scan;
 	auto context_wrapper = make_shared_ptr<RelationContextWrapper>(context);
+	if (GetJoinRefHint(sget.common()) == "recursive_ref") {
+		// A recursive CTE's self-reference: build a non-binding placeholder that scans the CTE
+		// name (resolved later within the enclosing RecursiveCTENode) and reports the schema.
+		auto &base = sget.base_schema();
+		auto &struct_type = base.struct_();
+		vector<ColumnDefinition> cols;
+		for (int i = 0; i < base.names_size() && i < struct_type.types_size(); i++) {
+			cols.emplace_back(base.names(i), SubstraitToDuckType(struct_type.types(i)));
+		}
+		return make_shared_ptr<RecursiveSelfRefRelation>(context, sget.named_table().names(0), std::move(cols));
+	}
 	if (sget.has_named_table()) {
 		// Names are emitted most-qualified first. Accept 1 (table), 2 (schema, table),
 		// or 3 (catalog, schema, table) elements; default the missing outer parts.
@@ -1337,6 +1391,10 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformSetOp(const substrait::Rel &sop
                                                        const google::protobuf::RepeatedPtrField<std::string> *names) {
 	D_ASSERT(sop.has_set());
 	auto &set = sop.set();
+	substrait::Expression_Nested_Struct rec_hint;
+	if (GetEnhancementHint(set.common(), rec_hint) && rec_hint.fields(0).literal().string() == "recursive_cte") {
+		return TransformRecursiveCTE(sop);
+	}
 	auto set_op_type = set.op();
 	auto type = TransformSetOperationType(set_op_type);
 	// DuckDB represents UNION ALL as SetOperationType::UNION with setop_all=true.
@@ -1353,6 +1411,42 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformSetOp(const substrait::Rel &sop
 	auto rhs = TransformOp(inputs[1], names);
 
 	return make_shared_ptr<SetOpRelation>(std::move(lhs), std::move(rhs), type, setop_all);
+}
+
+shared_ptr<Relation> SubstraitToDuckDB::TransformRecursiveCTE(const substrait::Rel &sop) {
+	auto &set = sop.set();
+	substrait::Expression_Nested_Struct hint;
+	GetEnhancementHint(set.common(), hint);
+	auto ctename = hint.fields(1).literal().string();
+	bool union_all = set.op() == substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_ALL;
+
+	// Build the anchor and recursive terms as query nodes. The recursive term's self-reference is
+	// a RecursiveSelfRefRelation -> BaseTableRef(ctename), resolved once it sits inside the node.
+	auto base_qn = TransformOp(set.inputs(0))->GetQueryNode();
+	auto rec_qn = TransformOp(set.inputs(1))->GetQueryNode();
+
+	auto rcte_node = make_uniq<RecursiveCTENode>();
+	rcte_node->ctename = ctename;
+	rcte_node->union_all = union_all;
+	rcte_node->left = std::move(base_qn);
+	rcte_node->right = std::move(rec_qn);
+
+	auto cte_stmt = make_uniq<SelectStatement>();
+	cte_stmt->node = std::move(rcte_node);
+	auto cte_info = make_uniq<CommonTableExpressionInfo>();
+	cte_info->query = std::move(cte_stmt);
+
+	// SELECT * FROM <ctename> with the recursive CTE in scope.
+	auto outer = make_uniq<SelectNode>();
+	outer->select_list.push_back(make_uniq<StarExpression>());
+	auto from = make_uniq<BaseTableRef>();
+	from->table_name = ctename;
+	outer->from_table = std::move(from);
+	outer->cte_map.map.insert(ctename, std::move(cte_info));
+
+	auto stmt = make_uniq<SelectStatement>();
+	stmt->node = std::move(outer);
+	return make_shared_ptr<QueryRelation>(context, std::move(stmt), "recursive_cte");
 }
 
 shared_ptr<Relation> SubstraitToDuckDB::TransformWriteOp(const substrait::Rel &sop) {
