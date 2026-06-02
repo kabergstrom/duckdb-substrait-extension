@@ -1335,8 +1335,8 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformWindowOp(const substrait::Rel &
 			}
 		}
 		
-		// Reapply the GROUPS frame mode, EXCLUDE clause, and FILTER the producer recorded
-		// out-of-band as a [code, filter] pair per window function (field 0 is the tag).
+		// Reapply the GROUPS frame mode, EXCLUDE clause, IGNORE NULLS, and FILTER the producer
+		// recorded out-of-band as a [code, filter] pair per window function (field 0 is the tag).
 		if (have_frame_hint && 1 + func_idx * 2 < frame_hint.fields_size()) {
 			auto code = frame_hint.fields(1 + func_idx * 2).literal().i32();
 			auto &filter_field = frame_hint.fields(2 + func_idx * 2);
@@ -1360,7 +1360,8 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformWindowOp(const substrait::Rel &
 				window_expr->start = to_groups(window_expr->start);
 				window_expr->end = to_groups(window_expr->end);
 			}
-			window_expr->exclude_clause = static_cast<WindowExcludeMode>(code >> 1);
+			window_expr->exclude_clause = static_cast<WindowExcludeMode>((code >> 1) & 0x3);
+			window_expr->ignore_nulls = ((code >> 3) & 0x1) != 0;
 		}
 		func_idx++;
 

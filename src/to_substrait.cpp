@@ -2293,15 +2293,17 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 		auto upper_bound = swin_func->mutable_upper_bound();
 		TransformWindowBoundary(dwin_expr.end, dwin_expr.end_expr, upper_bound, false);
 
-		// Record GROUPS-ness + EXCLUDE for this function (bit 0 = GROUPS frame, bits 1+ =
-		// WindowExcludeMode). substrait's bounds_type only has ROWS/RANGE, so a GROUPS frame is
-		// emitted as ROWS above and corrected here.
+		// Record GROUPS-ness + EXCLUDE + IGNORE NULLS for this function (bit 0 = GROUPS frame,
+		// bits 1-2 = WindowExcludeMode, bit 3 = IGNORE NULLS). substrait's bounds_type only has
+		// ROWS/RANGE and no exclude / null-handling, so a GROUPS frame is emitted as ROWS above
+		// and all three are corrected on the consumer side.
 		auto is_groups = [](WindowBoundary b) {
 			return b == WindowBoundary::CURRENT_ROW_GROUPS || b == WindowBoundary::EXPR_PRECEDING_GROUPS ||
 			       b == WindowBoundary::EXPR_FOLLOWING_GROUPS;
 		};
 		int32_t code = (is_groups(dwin_expr.start) || is_groups(dwin_expr.end)) ? 1 : 0;
-		code |= static_cast<int32_t>(dwin_expr.exclude_clause) << 1;
+		code |= (static_cast<int32_t>(dwin_expr.exclude_clause) & 0x3) << 1;
+		code |= (dwin_expr.ignore_nulls ? 1 : 0) << 3;
 		frame_hint.add_fields()->mutable_literal()->set_i32(code);
 		auto filter_field = frame_hint.add_fields();
 		if (dwin_expr.filter_expr) {
