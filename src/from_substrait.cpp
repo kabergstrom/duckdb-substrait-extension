@@ -989,16 +989,28 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformReadOp(const substrait::Rel &so
 		}
 		auto func_name = call.fields(0).literal().string();
 		vector<Value> parameters;
-		for (int i = 1; i < call.fields_size(); i++) {
-			parameters.push_back(TransformLiteralToValue(call.fields(i).literal()));
+		named_parameter_map_t named_params;
+		// Fields are positional args until the named-params sentinel, then (name, value) pairs.
+		int i = 1;
+		for (; i < call.fields_size(); i++) {
+			auto &fld = call.fields(i);
+			if (fld.has_literal() && fld.literal().has_string() &&
+			    fld.literal().string() == "__substrait_named_params__") {
+				i++;
+				break;
+			}
+			parameters.push_back(TransformLiteralToValue(fld.literal()));
 		}
-		named_parameter_map_t empty_named_params;
+		for (; i + 1 < call.fields_size(); i += 2) {
+			auto name = call.fields(i).literal().string();
+			named_params[name] = TransformLiteralToValue(call.fields(i + 1).literal());
+		}
 		if (acquire_lock) {
 			scan = make_shared_ptr<TableFunctionRelation>(context, func_name, std::move(parameters),
-			                                              empty_named_params);
+			                                              std::move(named_params));
 		} else {
 			scan = make_shared_ptr<TableFunctionRelation>(context_wrapper, func_name, std::move(parameters),
-			                                              empty_named_params);
+			                                              std::move(named_params));
 		}
 	} else if (sget.has_local_files()) {
 		vector<Value> parquet_files;

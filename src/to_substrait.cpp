@@ -2763,43 +2763,70 @@ void DuckDBToSubstrait::EmitGetProjection(LogicalGet &dget, substrait::ReadRel *
 	}
 }
 
+// Sentinel field marking the start of named (keyword) arguments in an extension-table encoding.
+// Everything before it is a positional argument; after it, fields alternate (name, value).
+static const char *kExtTableNamedParamsSentinel = "__substrait_named_params__";
+
+void DuckDBToSubstrait::EmitExtensionTableScan(LogicalGet &dget, substrait::ReadRel *sget) {
+	auto base_schema = new substrait::NamedStruct();
+	auto type_info = new substrait::Type_Struct();
+	type_info->set_nullability(substrait::Type_Nullability_NULLABILITY_REQUIRED);
+	for (idx_t i = 0; i < dget.names.size(); i++) {
+		base_schema->add_names(dget.names[i]);
+		auto depth_names = DepthFirstNames(dget.returned_types[i]);
+		for (auto &name : depth_names) {
+			base_schema->add_names(name);
+		}
+		*type_info->add_types() = DuckToSubstraitType(dget.returned_types[i], nullptr, false, false);
+	}
+	base_schema->set_allocated_struct_(type_info);
+	sget->set_allocated_base_schema(base_schema);
+
+	substrait::Expression_Nested_Struct call;
+	call.add_fields()->mutable_literal()->set_string(dget.function.name);
+	for (auto &param : dget.parameters) {
+		TransformConstant(param, *call.add_fields());
+	}
+	// Carry keyword arguments (e.g. read_csv's header=, delim=, columns=) so the rebuilt call
+	// binds the same way; without them an EXTERNAL reader could re-detect a different schema.
+	if (!dget.named_parameters.empty()) {
+		call.add_fields()->mutable_literal()->set_string(kExtTableNamedParamsSentinel);
+		for (auto &kv : dget.named_parameters) {
+			call.add_fields()->mutable_literal()->set_string(kv.first);
+			TransformConstant(kv.second, *call.add_fields());
+		}
+	}
+	sget->mutable_extension_table()->mutable_detail()->PackFrom(call);
+	// The function is rebuilt with its full native schema; emit the projection-pushdown mask
+	// so the consumer restricts/reorders its columns to the set this Get actually output,
+	// keeping positional references from parent Filter/Project relations valid.
+	EmitGetProjection(dget, sget);
+}
+
 substrait::Rel *DuckDBToSubstrait::TransformGet(LogicalOperator &dop) {
 	auto get_rel = new substrait::Rel();
 	auto &dget = dop.Cast<LogicalGet>();
 
 	if (!dget.function.get_bind_info) {
 		// Table functions such as range()/generate_series() have no get_bind_info and no
-		// native substrait representation. Encode the function name and its positional
-		// argument values into an extension table so the consumer can rebuild the call.
-		auto sget = get_rel->mutable_read();
-		auto base_schema = new substrait::NamedStruct();
-		auto type_info = new substrait::Type_Struct();
-		type_info->set_nullability(substrait::Type_Nullability_NULLABILITY_REQUIRED);
-		for (idx_t i = 0; i < dget.names.size(); i++) {
-			base_schema->add_names(dget.names[i]);
-			auto depth_names = DepthFirstNames(dget.returned_types[i]);
-			for (auto &name : depth_names) {
-				base_schema->add_names(name);
-			}
-			*type_info->add_types() = DuckToSubstraitType(dget.returned_types[i], nullptr, false, false);
-		}
-		base_schema->set_allocated_struct_(type_info);
-		sget->set_allocated_base_schema(base_schema);
-
-		substrait::Expression_Nested_Struct call;
-		call.add_fields()->mutable_literal()->set_string(dget.function.name);
-		for (auto &param : dget.parameters) {
-			TransformConstant(param, *call.add_fields());
-		}
-		sget->mutable_extension_table()->mutable_detail()->PackFrom(call);
-		// The function is rebuilt with its full native schema; emit the projection-pushdown mask
-		// so the consumer restricts/reorders its columns to the set this Get actually output,
-		// keeping positional references from parent Filter/Project relations valid.
-		EmitGetProjection(dget, sget);
+		// native substrait representation. Encode them as an extension table.
+		EmitExtensionTableScan(dget, get_rel->mutable_read());
 		return get_rel;
 	}
 	auto bind_info = dget.function.get_bind_info(dget.bind_data.get());
 	auto sget = get_rel->mutable_read();
+
+	// EXTERNAL scans (read_csv/read_json/read_blob/...) are rebuilt by re-invoking the function,
+	// which re-derives its own column layout. A pushed-down table filter is keyed by the GET's
+	// projected column order, which won't line up with that fresh layout, so rather than risk a
+	// silently-wrong result we only take this path when no filter was pushed down.
+	if (bind_info.type != ScanType::TABLE && bind_info.type != ScanType::PARQUET) {
+		if (!dget.table_filters.filters.empty()) {
+			throw NotImplementedException("This Scan Type is not yet implement for the to_substrait function");
+		}
+		EmitExtensionTableScan(dget, sget);
+		return get_rel;
+	}
 
 	if (!dget.table_filters.filters.empty()) {
 		// Pushdown filter
