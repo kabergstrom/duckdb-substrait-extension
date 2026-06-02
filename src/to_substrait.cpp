@@ -1986,11 +1986,13 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 			TransformOrder(dorder, *swindow->add_sorts());
 		}
 		
-		// substrait has no GROUPS frame mode and no frame EXCLUDE clause; carry them per window
-		// function so the consumer can reconstruct them (otherwise GROUPS silently degrades to
-		// ROWS and EXCLUDE is dropped - both produce wrong results).
-		vector<int32_t> frame_codes;
-		bool any_frame_code = false;
+		// substrait's WindowFunction has no GROUPS frame mode, no frame EXCLUDE clause, and no
+		// FILTER. Carry them per window function (a [code, filter] pair per function) so the
+		// consumer can reconstruct them; otherwise GROUPS silently degrades to ROWS, and EXCLUDE
+		// and FILTER are dropped - all producing wrong results (cache poison).
+		substrait::Expression_Nested_Struct frame_hint;
+		frame_hint.add_fields()->mutable_literal()->set_string("window_frame");
+		bool emit_frame_hint = false;
 		// Process each window function expression in this group
 		for (auto expr_idx : spec.expression_indices) {
 			auto &dexpr = dwindow.expressions[expr_idx];
@@ -2198,17 +2200,18 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 		};
 		int32_t code = (is_groups(dwin_expr.start) || is_groups(dwin_expr.end)) ? 1 : 0;
 		code |= static_cast<int32_t>(dwin_expr.exclude_clause) << 1;
-		frame_codes.push_back(code);
-		any_frame_code |= (code != 0);
+		frame_hint.add_fields()->mutable_literal()->set_i32(code);
+		auto filter_field = frame_hint.add_fields();
+		if (dwin_expr.filter_expr) {
+			TransformExpr(*dwin_expr.filter_expr, *filter_field);
+		} else {
+			filter_field->mutable_literal()->mutable_null()->mutable_bool_();
+		}
+		emit_frame_hint |= (code != 0 || dwin_expr.filter_expr != nullptr);
 		}
 
-		if (any_frame_code) {
-			substrait::Expression_Nested_Struct hint;
-			hint.add_fields()->mutable_literal()->set_string("window_frame");
-			for (auto code : frame_codes) {
-				hint.add_fields()->mutable_literal()->set_i32(code);
-			}
-			swindow->mutable_common()->mutable_advanced_extension()->mutable_enhancement()->PackFrom(hint);
+		if (emit_frame_hint) {
+			swindow->mutable_common()->mutable_advanced_extension()->mutable_enhancement()->PackFrom(frame_hint);
 		}
 
 		// Update current_input to chain the next window relation
