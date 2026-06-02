@@ -58,12 +58,6 @@ private:
 	//! A materialized CTE encountered mid-plan (inside a union/subquery): emit its body as a
 	//! top-level plan relation and return the transformed CTE-consuming body.
 	substrait::Rel *TransformMaterializedCTE(LogicalOperator &dop);
-	//! WITH RECURSIVE: emit base UNION[ALL] recursive as a SetRel tagged with the CTE name, and
-	//! emit the recursive self-reference (a CTE_REF) as a tagged read of the CTE name.
-	substrait::Rel *TransformRecursiveCTE(LogicalOperator &dop);
-	//! table_index -> name for recursive CTEs in scope, so a CTE_REF can be recognised as the
-	//! recursive self-reference.
-	unordered_map<idx_t, string> recursive_cte_names;
 
 	//! Methods to Transform Logical Operators to Substrait Relations
 	substrait::Rel *TransformOp(LogicalOperator &dop);

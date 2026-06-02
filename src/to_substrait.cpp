@@ -11,7 +11,6 @@
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
-#include "duckdb/planner/operator/logical_recursive_cte.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -2962,26 +2961,6 @@ substrait::Rel *DuckDBToSubstrait::TransformDeleteTable(LogicalOperator &dop) {
 substrait::Rel *DuckDBToSubstrait::TransformCTERef(LogicalOperator &dop) {
 	auto rel = new substrait::Rel();
 	auto &cte_ref = dop.Cast<LogicalCTERef>();
-	auto rec_it = recursive_cte_names.find(cte_ref.cte_index);
-	if (rec_it != recursive_cte_names.end()) {
-		// Recursive self-reference: emit a read of the CTE name, tagged so the consumer rebuilds
-		// it as a reference to the recurring table within the RecursiveCTENode's scope. The
-		// schema (names + types) is carried so the consumer can resolve columns without binding.
-		auto sget = rel->mutable_read();
-		sget->mutable_named_table()->add_names(rec_it->second);
-		auto base_schema = new substrait::NamedStruct();
-		auto type_info = new substrait::Type_Struct();
-		type_info->set_nullability(substrait::Type_Nullability_NULLABILITY_REQUIRED);
-		for (idx_t i = 0; i < cte_ref.chunk_types.size(); i++) {
-			base_schema->add_names(i < cte_ref.bound_columns.size() ? cte_ref.bound_columns[i]
-			                                                        : "col" + std::to_string(i));
-			*type_info->add_types() = DuckToSubstraitType(cte_ref.chunk_types[i], nullptr, false, false);
-		}
-		base_schema->set_allocated_struct_(type_info);
-		sget->set_allocated_base_schema(base_schema);
-		TagJoinRefType(sget->mutable_common(), "recursive_ref");
-		return rel;
-	}
 	auto it = find(cte_indices.begin(), cte_indices.end(), cte_ref.cte_index);
 	if (it == cte_indices.end()) {
 		throw InternalException("CTE reference index not found: " + to_string(cte_ref.cte_index));
@@ -3050,8 +3029,6 @@ substrait::Rel *DuckDBToSubstrait::TransformOp(LogicalOperator &dop) {
 		return TransformCTERef(dop);
 	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 		return TransformMaterializedCTE(dop);
-	case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
-		return TransformRecursiveCTE(dop);
 	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		return TransformDelimJoin(dop);
 	case LogicalOperatorType::LOGICAL_DELIM_GET:
@@ -3144,32 +3121,6 @@ substrait::RelRoot *DuckDBToSubstrait::TransformRootOp(LogicalOperator &dop) {
 	}
 
 	return root_rel;
-}
-
-substrait::Rel *DuckDBToSubstrait::TransformRecursiveCTE(LogicalOperator &dop) {
-	auto &rcte = dop.Cast<LogicalRecursiveCTE>();
-	// Make the CTE name resolvable while transforming the recursive term, so its self-reference
-	// (a CTE_REF to this table_index) is emitted as a tagged read of the CTE name.
-	recursive_cte_names[rcte.table_index] = rcte.ctename;
-
-	auto rel = new substrait::Rel();
-	auto set_op = rel->mutable_set();
-	set_op->set_op(rcte.union_all ? substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_ALL
-	                              : substrait::SetRel_SetOp::SetRel_SetOp_SET_OP_UNION_DISTINCT);
-	auto inputs = set_op->mutable_inputs();
-	inputs->AddAllocated(TransformOp(*rcte.children[0])); // base (anchor) term
-	inputs->AddAllocated(TransformOp(*rcte.children[1])); // recursive term
-
-	// Tag the set as a recursive CTE and carry the name + column count so the consumer can rebuild
-	// a RecursiveCTENode (substrait has no native recursive relation). Column references in the
-	// optimized plan are positional, so generic per-position aliases suffice.
-	substrait::Expression_Nested_Struct hint;
-	hint.add_fields()->mutable_literal()->set_string("recursive_cte");
-	hint.add_fields()->mutable_literal()->set_string(rcte.ctename);
-	hint.add_fields()->mutable_literal()->set_i32(static_cast<int32_t>(rcte.column_count));
-	set_op->mutable_common()->mutable_advanced_extension()->mutable_enhancement()->PackFrom(hint);
-	recursive_cte_names.erase(rcte.table_index);
-	return rel;
 }
 
 substrait::Rel *DuckDBToSubstrait::TransformMaterializedCTE(LogicalOperator &dop) {
