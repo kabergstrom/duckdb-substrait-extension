@@ -96,7 +96,7 @@ private:
 	substrait::Rel *TransformGet(LogicalOperator &dop);
 	//! Emit the column projection-pushdown mask a LogicalGet recorded, so the consumer can
 	//! restrict/reorder a rebuilt scan's columns to match the indices its parents reference.
-	void EmitGetProjection(LogicalGet &dget, substrait::ReadRel *sget);
+	void EmitGetProjection(LogicalGet &dget, substrait::ReadRel *sget, bool allow_rowid = false);
 	//! Encode a table function (its name, positional args, and named args) and its output schema
 	//! as an extension table the consumer can rebuild by re-invoking the function. Used for table
 	//! functions with no native substrait mapping (range/generate_series) and EXTERNAL scans

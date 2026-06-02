@@ -1212,6 +1212,41 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformReadOp(const substrait::Rel &so
 		throw NotImplementedException("Unsupported type of read operator for substrait");
 	}
 
+	// A rowid (-1 sentinel) projected column only resolves directly on the base table, not through
+	// the subquery a FilterRelation would wrap the scan in. Build the read as one flat
+	// SELECT <projection> FROM <table> WHERE <filter> instead, where rowid and the (base-relative)
+	// positional references all bind against the table.
+	bool projection_has_rowid = false;
+	if (sget.has_projection()) {
+		for (auto &si : sget.projection().select().struct_items()) {
+			if (si.field() == -1) {
+				projection_has_rowid = true;
+				break;
+			}
+		}
+	}
+	if (projection_has_rowid) {
+		auto select = make_uniq<SelectNode>();
+		select->from_table = scan->GetTableRef();
+		if (sget.has_filter()) {
+			select->where_clause = TransformExpr(sget.filter());
+		}
+		idx_t expr_idx = 0;
+		for (auto &sproj : sget.projection().select().struct_items()) {
+			unique_ptr<ParsedExpression> e;
+			if (sproj.field() == -1) {
+				e = make_uniq<ColumnRefExpression>("rowid");
+			} else {
+				e = make_uniq<PositionalReferenceExpression>(sproj.field() + 1);
+			}
+			e->SetAlias("expr_" + to_string(expr_idx++));
+			select->select_list.push_back(std::move(e));
+		}
+		auto stmt = make_uniq<SelectStatement>();
+		stmt->node = std::move(select);
+		return make_shared_ptr<QueryRelation>(context, std::move(stmt), "rowid_scan");
+	}
+
 	if (sget.has_filter()) {
 		scan = make_shared_ptr<FilterRelation>(std::move(scan), TransformExpr(sget.filter()));
 	}
@@ -1224,7 +1259,14 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformReadOp(const substrait::Rel &so
 			// FIXME how to get actually alias?
 			aliases.push_back("expr_" + to_string(expr_idx++));
 			// TODO make sure nothing else is in there
-			expressions.push_back(make_uniq<PositionalReferenceExpression>(sproj.field() + 1));
+			if (sproj.field() == -1) {
+				// Sentinel for a rowid column (substrait has no rowid): reference it by name on
+				// the underlying table scan. Other negative field values (e.g. the count-star
+				// virtual column) keep their prior positional handling.
+				expressions.push_back(make_uniq<ColumnRefExpression>("rowid"));
+			} else {
+				expressions.push_back(make_uniq<PositionalReferenceExpression>(sproj.field() + 1));
+			}
 		}
 		scan = make_shared_ptr<ProjectionRelation>(std::move(scan), std::move(expressions), std::move(aliases));
 	}

@@ -2776,47 +2776,47 @@ substrait::Rel *DuckDBToSubstrait::TransformEmptyResult(LogicalOperator &dop) {
 	return get_rel;
 }
 
-void DuckDBToSubstrait::EmitGetProjection(LogicalGet &dget, substrait::ReadRel *sget) {
+void DuckDBToSubstrait::EmitGetProjection(LogicalGet &dget, substrait::ReadRel *sget, bool allow_rowid) {
 	// A LogicalGet records the columns it actually outputs (projection pushdown). Parents
 	// reference columns by position in that pushed-down output, so the consumer must restrict
 	// and reorder the rebuilt scan's full native schema to match. Encode the kept native column
 	// indices as a StructSelect mask.
+	// A rowid column has no native field index. On a base table it is emitted as the sentinel -1
+	// so the consumer can rebuild it as a `rowid` reference (substrait has no rowid concept); for
+	// other scans (views, CSV, parquet, table functions) rowid is not a resolvable column, so it
+	// is dropped as before (it only ever appears there as COUNT(*)'s internal scan column, which
+	// counts rows fine without it).
+	const int32_t ROWID_FIELD = -1;
+	// Collect the output field for each scanned column in order (skipping unrepresentable rowids).
+	vector<int32_t> fields;
+	auto add_col = [&](const ColumnIndex &cid) {
+		if (cid.IsRowIdColumn()) {
+			if (allow_rowid) {
+				fields.push_back(ROWID_FIELD);
+			}
+		} else {
+			fields.push_back(static_cast<int32_t>(cid.GetPrimaryIndex()));
+		}
+	};
+	auto &column_ids = dget.GetColumnIds();
 	if (!dget.projection_ids.empty()) {
+		for (auto col_idx : dget.projection_ids) {
+			add_col(column_ids[col_idx]);
+		}
+	} else {
+		for (auto &cid : column_ids) {
+			add_col(cid);
+		}
+	}
+	if (!fields.empty()) {
 		auto projection = new substrait::Expression_MaskExpression();
-		// fixme: whatever this means
 		projection->set_maintain_singular_struct(true);
 		auto select = new substrait::Expression_MaskExpression_StructSelect();
-		auto &column_ids = dget.GetColumnIds();
-		for (auto col_idx : dget.projection_ids) {
-			auto struct_item = select->add_struct_items();
-			if (!column_ids[col_idx].IsRowIdColumn()) {
-				struct_item->set_field(static_cast<int32_t>(column_ids[col_idx].GetPrimaryIndex()));
-			}
-			// FIXME do we need to set the child? if yes, to what?
+		for (auto field : fields) {
+			select->add_struct_items()->set_field(field);
 		}
-		if (select->struct_items_size() != 0) {
-			projection->set_allocated_select(select);
-			sget->set_allocated_projection(projection);
-		}
-	} else if (!dget.GetColumnIds().empty()) {
-		auto &column_ids = dget.GetColumnIds();
-		vector<int> column_indices;
-		for (auto &column_id : column_ids) {
-			if (!column_id.IsRowIdColumn()) {
-				column_indices.push_back(column_id.GetPrimaryIndex());
-			}
-		}
-		if (!column_indices.empty()) {
-			auto projection = new substrait::Expression_MaskExpression();
-			projection->set_maintain_singular_struct(true);
-			auto select = new substrait::Expression_MaskExpression_StructSelect();
-			for (auto col_idx : column_indices) {
-				auto struct_item = select->add_struct_items();
-				struct_item->set_field(static_cast<int32_t>(col_idx));
-			}
-			projection->set_allocated_select(select);
-			sget->set_allocated_projection(projection);
-		}
+		projection->set_allocated_select(select);
+		sget->set_allocated_projection(projection);
 	}
 }
 
@@ -2897,14 +2897,15 @@ substrait::Rel *DuckDBToSubstrait::TransformGet(LogicalOperator &dop) {
 		sget->set_allocated_filter(filter);
 	}
 
-	EmitGetProjection(dget, sget);
-
 	// Add Table Schema
 	switch (bind_info.type) {
 	case ScanType::TABLE:
+		// rowid resolves only on base tables, so the rowid sentinel is allowed here.
+		EmitGetProjection(dget, sget, /*allow_rowid=*/true);
 		TransformTableScanToSubstrait(dget, sget, bind_info);
 		break;
 	case ScanType::PARQUET:
+		EmitGetProjection(dget, sget);
 		TransformParquetScanToSubstrait(dget, sget, bind_info, *dget.bind_data);
 		break;
 	default:
