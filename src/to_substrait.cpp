@@ -3027,6 +3027,8 @@ substrait::Rel *DuckDBToSubstrait::TransformOp(LogicalOperator &dop) {
 		return TransformDeleteTable(dop);
 	case LogicalOperatorType::LOGICAL_CTE_REF:
 		return TransformCTERef(dop);
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		return TransformMaterializedCTE(dop);
 	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
 		return TransformDelimJoin(dop);
 	case LogicalOperatorType::LOGICAL_DELIM_GET:
@@ -3119,6 +3121,16 @@ substrait::RelRoot *DuckDBToSubstrait::TransformRootOp(LogicalOperator &dop) {
 	}
 
 	return root_rel;
+}
+
+substrait::Rel *DuckDBToSubstrait::TransformMaterializedCTE(LogicalOperator &dop) {
+	auto &lmc = dop.Cast<LogicalMaterializedCTE>();
+	// Emit the CTE body as a top-level plan relation (referenced later by CTE_REF via its
+	// ordinal in cte_indices), then transform the body that consumes it. Works at any depth, so
+	// CTEs nested inside a union/subquery round-trip too.
+	cte_indices.push_back(lmc.table_index);
+	plan.add_relations()->set_allocated_rel(TransformOp(*lmc.children[0]));
+	return TransformOp(*lmc.children[1]);
 }
 
 LogicalOperator *DuckDBToSubstrait::TransformCTE(LogicalMaterializedCTE &dop) {

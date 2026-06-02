@@ -55,6 +55,9 @@ private:
 	substrait::RelRoot *TransformRootOp(LogicalOperator &dop);
 	//! Transforms Common Table Expressions (at root level)
 	LogicalOperator *TransformCTE(LogicalMaterializedCTE &dop);
+	//! A materialized CTE encountered mid-plan (inside a union/subquery): emit its body as a
+	//! top-level plan relation and return the transformed CTE-consuming body.
+	substrait::Rel *TransformMaterializedCTE(LogicalOperator &dop);
 
 	//! Methods to Transform Logical Operators to Substrait Relations
 	substrait::Rel *TransformOp(LogicalOperator &dop);
