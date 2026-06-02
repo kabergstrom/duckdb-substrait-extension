@@ -1245,6 +1245,8 @@ shared_ptr<Relation> SubstraitToDuckDB::TransformWindowOp(const substrait::Rel &
 			expr_type = ExpressionType::WINDOW_LAST_VALUE;
 		} else if (remapped_name == "nth_value") {
 			expr_type = ExpressionType::WINDOW_NTH_VALUE;
+		} else if (remapped_name == "fill") {
+			expr_type = ExpressionType::WINDOW_FILL;
 		} else {
 			// Default to WINDOW_AGGREGATE for aggregate functions used as window functions
 			expr_type = ExpressionType::WINDOW_AGGREGATE;

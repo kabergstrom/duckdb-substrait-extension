@@ -5,6 +5,7 @@
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/execution/index/art/art_key.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
@@ -2117,6 +2118,9 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 			case ExpressionType::WINDOW_NTH_VALUE:
 				function_name = "nth_value";
 				break;
+			case ExpressionType::WINDOW_FILL:
+				function_name = "fill";
+				break;
 			default:
 				throw NotImplementedException("Unsupported window function type: " + ExpressionTypeToString(dwin_expr.type));
 			}
@@ -2188,8 +2192,42 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 		
 		swin_func->set_bounds_type(bounds_type);
 		
+		// Fold a window-bound offset expression to a constant int64 offset.
+		// ROWS/GROUPS bounds carry the offset directly (possibly cast-wrapped), so a scalar
+		// fold recovers it. RANGE bounds are rewritten at bind time to `order_expr +/- offset`
+		// (children[1] is the offset), so the order column itself is not foldable; we fold the
+		// offset operand instead. The original (pre-rewrite) constant is what the consumer needs,
+		// since it reconstructs a parser-level RANGE bound that the binder re-expands.
+		std::function<bool(const Expression &, int64_t &)> FoldWindowOffset =
+		    [this, &FoldWindowOffset](const Expression &expr, int64_t &result) -> bool {
+			Value v;
+			// Only fold expressions with no column refs (IsFoldable); evaluating a column
+			// reference against an empty chunk would crash rather than fail cleanly.
+			if (expr.IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, expr, v) && !v.IsNull()) {
+				// Substrait window offsets are int64. Only integral offsets are representable;
+				// INTERVAL/DECIMAL/FLOAT RANGE offsets would lose precision, so reject them
+				// cleanly rather than silently truncating (which would poison the round-trip).
+				if (!v.type().IsIntegral()) {
+					return false;
+				}
+				Value casted;
+				if (v.DefaultTryCastAs(LogicalType(LogicalType::BIGINT), casted, nullptr) && !casted.IsNull()) {
+					result = casted.GetValue<int64_t>();
+					return true;
+				}
+				return false;
+			}
+			// RANGE rewrite: a binary function whose offset operand folds to a constant.
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				auto &func = expr.Cast<BoundFunctionExpression>();
+				if (func.children.size() == 2) {
+					return FoldWindowOffset(*func.children[1], result);
+				}
+			}
+			return false;
+		};
 		// Helper function to transform window boundaries
-		auto TransformWindowBoundary = [](WindowBoundary boundary_type,
+		auto TransformWindowBoundary = [&FoldWindowOffset](WindowBoundary boundary_type,
 		                                   const unique_ptr<Expression>& boundary_expr,
 		                                   substrait::Expression_WindowFunction_Bound* bound,
 		                                   bool is_start_bound) {
@@ -2207,12 +2245,9 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 			case WindowBoundary::EXPR_PRECEDING_RANGE:
 			case WindowBoundary::EXPR_PRECEDING_GROUPS:
 				if (boundary_expr) {
-					// For now, we only support constant integer offsets
-					// TODO: Support expression-based offsets
-					if (boundary_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-						auto &const_expr = boundary_expr->Cast<BoundConstantExpression>();
-						auto preceding = bound->mutable_preceding();
-						preceding->set_offset(const_expr.value.GetValue<int64_t>());
+					int64_t offset;
+					if (FoldWindowOffset(*boundary_expr, offset)) {
+						bound->mutable_preceding()->set_offset(offset);
 					} else {
 						throw NotImplementedException("Only constant offsets are supported for window bounds");
 					}
@@ -2224,11 +2259,9 @@ substrait::Rel *DuckDBToSubstrait::TransformWindow(LogicalOperator &dop) {
 			case WindowBoundary::EXPR_FOLLOWING_RANGE:
 			case WindowBoundary::EXPR_FOLLOWING_GROUPS:
 				if (boundary_expr) {
-					// For now, we only support constant integer offsets
-					if (boundary_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-						auto &const_expr = boundary_expr->Cast<BoundConstantExpression>();
-						auto following = bound->mutable_following();
-						following->set_offset(const_expr.value.GetValue<int64_t>());
+					int64_t offset;
+					if (FoldWindowOffset(*boundary_expr, offset)) {
+						bound->mutable_following()->set_offset(offset);
 					} else {
 						throw NotImplementedException("Only constant offsets are supported for window bounds");
 					}
